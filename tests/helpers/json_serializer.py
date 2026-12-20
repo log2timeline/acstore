@@ -3,10 +3,24 @@
 
 import unittest
 
+from acstore.containers import interface as containers_interface
 from acstore.containers import manager
 from acstore.helpers import json_serializer
 
 from tests import test_lib as shared_test_lib
+
+
+class _TestIdentifierContainer(containers_interface.AttributeContainer):
+    """Attribute container with an identifier attribute for testing."""
+
+    CONTAINER_TYPE = "test_identifier_container"
+
+    SCHEMA = {"reference": "AttributeContainerIdentifier"}
+
+    def __init__(self):
+        """Initializes an attribute container."""
+        super().__init__()
+        self.reference = None
 
 
 class AttributeContainerJSONSerializerTest(shared_test_lib.BaseTestCase):
@@ -56,6 +70,21 @@ class AttributeContainerJSONSerializerTest(shared_test_lib.BaseTestCase):
         self.assertIsNotNone(attribute_container)
         self.assertEqual(attribute_container.CONTAINER_TYPE, "test_container")
         self.assertEqual(attribute_container.attribute, "MyAttribute")
+
+        self._TEST_MANAGER.RegisterAttributeContainer(_TestIdentifierContainer)
+        try:
+            null_ref_json = {
+                "__container_type__": "test_identifier_container",
+                "__type__": "AttributeContainer",
+                "reference": None,
+            }
+            container = self._TEST_SERIALIZER.ConvertJSONToAttributeContainer(
+                null_ref_json
+            )
+            self.assertIsNone(container.reference)
+
+        finally:
+            self._TEST_MANAGER.DeregisterAttributeContainer(_TestIdentifierContainer)
 
 
 if __name__ == "__main__":

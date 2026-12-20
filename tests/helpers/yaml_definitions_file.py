@@ -40,6 +40,17 @@ class YAMLAttributeContainerDefinitionsFileTest(shared_test_lib.BaseTestCase):
             test_definitions_file._ReadDefinition({})
 
         with self.assertRaises(errors.ParseError):
+            test_definitions_file._ReadDefinition(["not", "a", "dict"])
+
+        with self.assertRaises(errors.ParseError):
+            test_definitions_file._ReadDefinition(
+                {
+                    "name": "windows_eventlog_message_file",
+                    "attributes": [{"name": "SCHEMA", "type": "str"}],
+                }
+            )
+
+        with self.assertRaises(errors.ParseError):
             test_definitions_file._ReadDefinition(
                 {"name": "windows_eventlog_message_file", "attributes": []}
             )

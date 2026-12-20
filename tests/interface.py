@@ -81,6 +81,17 @@ class AttributeContainerStoreWithReadCacheTest(test_lib.BaseTestCase):
             test_store._CacheAttributeContainerByIndex(attribute_container, 0)
             self.assertEqual(len(test_store._attribute_container_cache), 1)
 
+            # Updating an existing key at capacity must not evict another entry.
+            setattr(test_store, "_MAXIMUM_CACHED_CONTAINERS", 2)
+            test_store._CacheAttributeContainerByIndex(attribute_container, 1)
+            test_store._CacheAttributeContainerByIndex(attribute_container, 0)
+            self.assertEqual(len(test_store._attribute_container_cache), 2)
+            self.assertIsNotNone(
+                test_store._GetCachedAttributeContainer(
+                    attribute_container.CONTAINER_TYPE, 1
+                )
+            )
+
     def testGetCachedAttributeContainer(self):
         """Tests the _GetCachedAttributeContainer function."""
         attribute_container = test_lib.TestAttributeContainer()

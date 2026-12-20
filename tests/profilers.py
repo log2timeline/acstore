@@ -16,7 +16,14 @@ class CPUTimeMeasurementTest(test_lib.BaseTestCase):
         """Tests the SampleStart and SampleStop functions."""
         cpu_measurement = profilers.CPUTimeMeasurement()
         cpu_measurement.SampleStart()
+        time.sleep(0.01)
         cpu_measurement.SampleStop()
+        first_total = cpu_measurement.total_cpu_time
+        self.assertGreater(first_total, 0)
+
+        time.sleep(0.01)
+        cpu_measurement.SampleStop()
+        self.assertEqual(cpu_measurement.total_cpu_time, first_total)
 
 
 class StorageProfilerTest(test_lib.BaseTestCase):

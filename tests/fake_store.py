@@ -148,6 +148,14 @@ class FakeAttributeContainerStoreTest(test_lib.BaseTestCase):
 
         test_store.Close()
 
+        with self.assertRaises(OSError):
+            test_store.GetAttributeContainerByIndex(
+                attribute_container.CONTAINER_TYPE, 0
+            )
+
+        with self.assertRaises(OSError):
+            test_store.GetAttributeContainers(attribute_container.CONTAINER_TYPE)
+
     def testGetAttributeContainers(self):
         """Tests the GetAttributeContainers function."""
         attribute_container = test_lib.TestAttributeContainer()
@@ -269,7 +277,14 @@ class FakeAttributeContainerStoreTest(test_lib.BaseTestCase):
         )
         self.assertEqual(number_of_containers, 1)
 
+        attribute_container.attribute = "saved"
         test_store.UpdateAttributeContainer(attribute_container)
+        attribute_container.attribute = "mutated_after_update"
+
+        stored_container = test_store.GetAttributeContainerByIndex(
+            attribute_container.CONTAINER_TYPE, 0
+        )
+        self.assertEqual(stored_container.attribute, "saved")
 
         number_of_containers = test_store.GetNumberOfAttributeContainers(
             attribute_container.CONTAINER_TYPE

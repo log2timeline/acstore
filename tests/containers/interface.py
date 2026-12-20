@@ -11,6 +11,13 @@ from tests import test_lib
 class AttributeContainerIdentifierTest(test_lib.BaseTestCase):
     """Tests for the attribute container identifier."""
 
+    def testCopyFromString(self):
+        """Tests the CopyFromString function."""
+        identifier = interface.AttributeContainerIdentifier()
+        identifier.CopyFromString("test_container.42")
+        self.assertEqual(identifier.name, "test_container")
+        self.assertEqual(identifier.sequence_number, 42)
+
     def testCopyToString(self):
         """Tests the CopyToString function."""
         sequence_number = id(self)
@@ -27,6 +34,28 @@ class AttributeContainerTest(test_lib.BaseTestCase):
     """Tests for the attribute container interface."""
 
     # pylint: disable=protected-access
+
+    def testCopyFromDict(self):
+        """Tests the CopyFromDict function."""
+        attribute_container = interface.AttributeContainer()
+        attribute_container.CopyFromDict(
+            {
+                "_ignored": "hidden",
+                "attribute_name": "MyName",
+                "attribute_value": "MyValue",
+            }
+        )
+        self.assertFalse(hasattr(attribute_container, "_ignored"))
+        self.assertEqual(attribute_container.attribute_name, "MyName")
+        self.assertEqual(attribute_container.attribute_value, "MyValue")
+
+        setattr(
+            attribute_container,
+            "_SERIALIZABLE_PROTECTED_ATTRIBUTES",
+            ["_protected_attribute"],
+        )
+        attribute_container.CopyFromDict({"_protected_attribute": "kept"})
+        self.assertEqual(attribute_container._protected_attribute, "kept")
 
     def testCopyToDict(self):
         """Tests the CopyToDict function."""
@@ -167,6 +196,8 @@ class AttributeContainerTest(test_lib.BaseTestCase):
         """Tests the MatchesExpression function."""
         attribute_container = interface.AttributeContainer()
         attribute_container.name = "value"
+        attribute_container.count = -5
+        attribute_container.empty = None
 
         result = attribute_container.MatchesExpression('name == "value"')
         self.assertTrue(result)
@@ -176,6 +207,21 @@ class AttributeContainerTest(test_lib.BaseTestCase):
 
         result = attribute_container.MatchesExpression("bogus")
         self.assertFalse(result)
+
+        result = attribute_container.MatchesExpression(
+            'empty == "x" or name == "value"'
+        )
+        self.assertTrue(result)
+
+        result = attribute_container.MatchesExpression(
+            '(name == "other" or name == "value") and count == -5'
+        )
+        self.assertTrue(result)
+
+        with self.assertRaises(TypeError):
+            attribute_container.MatchesExpression(
+                "().__class__.__base__.__subclasses__()"
+            )
 
     def testSetIdentifier(self):
         """Tests the SetIdentifier function."""

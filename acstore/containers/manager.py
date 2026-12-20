@@ -19,9 +19,14 @@ class AttributeContainersManager:
         Raises:
           ValueError: if the container type is not supported.
         """
-        container_class = cls._attribute_container_classes.get(container_type, None)
+        lookup_type = (
+            container_type.lower()
+            if isinstance(container_type, str)
+            else container_type
+        )
+        container_class = cls._attribute_container_classes.get(lookup_type, None)
         if not container_class:
-            raise ValueError(f"Unsupported container type: {container_type:s}")
+            raise ValueError(f"Unsupported container type: {container_type!s}")
 
         return container_class()
 
@@ -71,7 +76,12 @@ class AttributeContainersManager:
         Raises:
           ValueError: if the container type is not supported.
         """
-        container_class = cls._attribute_container_classes.get(container_type, None)
+        lookup_type = (
+            container_type.lower()
+            if isinstance(container_type, str)
+            else container_type
+        )
+        container_class = cls._attribute_container_classes.get(lookup_type, None)
         if not container_class:
             raise ValueError(f"Unsupported container type: {container_type!s}")
 

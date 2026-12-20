@@ -34,10 +34,6 @@ class YAMLAttributeContainerDefinitionsFile:
     * attributes, defines the attributes of the container.
     """
 
-    _SUPPORTED_DATA_TYPES = frozenset(
-        ["AttributeContainerIdentifier", "bool", "int", "str", "timestamp"]
-    )
-
     _SUPPORTED_KEYS = frozenset(["attributes", "name"])
 
     def _ReadDefinition(self, definition_values):
@@ -53,8 +49,10 @@ class YAMLAttributeContainerDefinitionsFile:
         Raises:
           ParseError: if the definition is not set or incorrect.
         """
-        if not definition_values:
-            raise errors.ParseError("Missing attribute container definition values.")
+        if not definition_values or not isinstance(definition_values, dict):
+            raise errors.ParseError(
+                "Missing or invalid attribute container definition values."
+            )
 
         different_keys = set(definition_values) - self._SUPPORTED_KEYS
         if different_keys:
@@ -87,7 +85,7 @@ class YAMLAttributeContainerDefinitionsFile:
                     f"missing of attribute: {attribute_index:d}."
                 )
 
-            if attribute_name in class_attributes:
+            if attribute_name in class_attributes or attribute_name == "SCHEMA":
                 raise errors.ParseError(
                     f"Invalid attribute container definition: {container_name:s} "
                     f"attribute: {attribute_name:s} already set."

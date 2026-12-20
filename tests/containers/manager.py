@@ -3,9 +3,18 @@
 
 import unittest
 
+from acstore.containers import interface as containers_interface
 from acstore.containers import manager
 
 from tests import test_lib as shared_test_lib
+
+
+class _TestMixedCaseContainer(containers_interface.AttributeContainer):
+    """Attribute container with mixed-case type name for testing."""
+
+    CONTAINER_TYPE = "TestMixedCase"
+
+    SCHEMA = {"attribute": "str"}
 
 
 class AttributeContainersManagerTest(shared_test_lib.BaseTestCase):
@@ -96,6 +105,20 @@ class AttributeContainersManagerTest(shared_test_lib.BaseTestCase):
         self.assertEqual(
             len(self._TEST_MANAGER._attribute_container_classes), number_of_classes
         )
+
+    def testMixedCaseContainerType(self):
+        """Tests lookup of a container registered with a mixed-case type name."""
+        self._TEST_MANAGER.RegisterAttributeContainer(_TestMixedCaseContainer)
+
+        try:
+            container = self._TEST_MANAGER.CreateAttributeContainer("TestMixedCase")
+            self.assertIsInstance(container, _TestMixedCaseContainer)
+
+            schema = self._TEST_MANAGER.GetSchema("TestMixedCase")
+            self.assertEqual(schema, _TestMixedCaseContainer.SCHEMA)
+
+        finally:
+            self._TEST_MANAGER.DeregisterAttributeContainer(_TestMixedCaseContainer)
 
 
 if __name__ == "__main__":

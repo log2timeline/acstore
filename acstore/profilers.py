@@ -1,6 +1,5 @@
 """The profiler classes."""
 
-import codecs
 import gzip
 import os
 import time
@@ -31,6 +30,7 @@ class CPUTimeMeasurement:
         """Stops measuring the CPU time."""
         if self._start_cpu_time is not None:
             self.total_cpu_time += time.perf_counter() - self._start_cpu_time
+            self._start_cpu_time = None
 
 
 class StorageProfiler:
@@ -58,7 +58,6 @@ class StorageProfiler:
         self._path = path
         self._profile_measurements = {}
         self._sample_file = None
-        self._start_time = None
 
     def _WritesString(self, content):
         """Writes a string to the sample file.
@@ -66,8 +65,7 @@ class StorageProfiler:
         Args:
           content (str): content to write to the sample file.
         """
-        content_bytes = codecs.encode(content, "utf-8")
-        self._sample_file.write(content_bytes)
+        self._sample_file.write(content.encode("utf-8"))
 
     @classmethod
     def IsSupported(cls):
@@ -111,8 +109,6 @@ class StorageProfiler:
 
         self._sample_file = gzip.open(filename, "wb")
         self._WritesString(self._FILE_HEADER)
-
-        self._start_time = time.time()
 
     def StartTiming(self, profile_name):
         """Starts timing CPU time.

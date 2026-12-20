@@ -56,7 +56,8 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
                 f"identifier: {lookup_key:s}"
             )
 
-        containers[lookup_key] = container
+        # Make sure the fake storage preserves the state of the attribute container.
+        containers[lookup_key] = copy.deepcopy(container)
 
     def _WriteNewAttributeContainer(self, container):
         """Writes a new attribute container to the store.
@@ -113,7 +114,12 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
 
         Returns:
           AttributeContainer: attribute container or None if not available.
+
+        Raises:
+          OSError: if the store cannot be read from.
         """
+        self._RaiseIfNotReadable()
+
         containers = self._attribute_containers.get(container_type, {})
 
         lookup_key = identifier.CopyToString()
@@ -128,7 +134,12 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
 
         Returns:
           AttributeContainer: attribute container or None if not available.
+
+        Raises:
+          OSError: if the store cannot be read from.
         """
+        self._RaiseIfNotReadable()
+
         containers = self._attribute_containers.get(container_type, {})
         number_of_containers = len(containers)
         if index < 0 or index >= number_of_containers:
@@ -139,6 +150,22 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
 
         return containers[lookup_key]
 
+    def _GetAttributeContainersWithFilter(self, container_type, filter_ast=None):
+        """Retrieves a specific type of attribute containers.
+
+        Args:
+          container_type (str): attribute container type.
+          filter_ast (Optional[ast.AST]): parsed filter expression AST.
+
+        Yields:
+          AttributeContainer: attribute container.
+        """
+        for attribute_container in self._attribute_containers.get(
+            container_type, {}
+        ).values():
+            if attribute_container.MatchesExpression(filter_ast):
+                yield attribute_container
+
     def GetAttributeContainers(self, container_type, filter_expression=None):
         """Retrieves a specific type of attribute containers.
 
@@ -147,18 +174,21 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
           filter_expression (Optional[str]): expression to filter the resulting
               attribute containers by.
 
-        Yield:
-          AttributeContainer: attribute container.
-        """
-        if filter_expression:
-            expression_ast = ast.parse(filter_expression, mode="eval")
-            filter_expression = compile(expression_ast, "<string>", mode="eval")
+        Returns:
+          generator(AttributeContainer): attribute container generator.
 
-        for attribute_container in self._attribute_containers.get(
-            container_type, {}
-        ).values():
-            if attribute_container.MatchesExpression(filter_expression):
-                yield attribute_container
+        Raises:
+          OSError: if the store cannot be read from.
+        """
+        self._RaiseIfNotReadable()
+
+        filter_ast = None
+        if filter_expression:
+            filter_ast = ast.parse(filter_expression, mode="eval").body
+
+        return self._GetAttributeContainersWithFilter(
+            container_type, filter_ast=filter_ast
+        )
 
     def GetNumberOfAttributeContainers(self, container_type):
         """Retrieves the number of a specific type of attribute containers.
