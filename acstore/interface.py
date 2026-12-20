@@ -1,6 +1,7 @@
 """The attribute container store interface."""
 
 import abc
+import ast
 import collections
 import copy
 
@@ -78,6 +79,47 @@ class AttributeContainerStore:
             schema = {}
 
         return schema
+
+    def _IsValidContainerIdentifier(self, container_type, identifier):
+        """Determines if an identifier is valid for a container type.
+
+        Args:
+          container_type (str): attribute container type.
+          identifier (AttributeContainerIdentifier): attribute container
+              identifier.
+
+        Returns:
+          bool: True if the identifier matches the container type and has a
+              sequence number.
+        """
+        return bool(
+            identifier
+            and identifier.name
+            and identifier.name.lower() == container_type.lower()
+            and identifier.sequence_number is not None
+        )
+
+    def _ParseFilterExpression(self, filter_expression):
+        """Parses and validates a filter expression.
+
+        Args:
+          filter_expression (Optional[str]): expression to filter attribute
+              containers by.
+
+        Returns:
+          ast.AST: parsed filter expression AST or None if empty.
+
+        Raises:
+          TypeError: if the filter expression is not supported.
+        """
+        if not filter_expression:
+            return None
+
+        filter_ast = ast.parse(filter_expression, mode="eval").body
+        if not isinstance(filter_ast, (ast.BoolOp, ast.Compare)):
+            raise TypeError(filter_ast)
+
+        return filter_ast
 
     @abc.abstractmethod
     def _RaiseIfNotReadable(self):
@@ -234,8 +276,22 @@ class AttributeContainerStoreWithReadCache(AttributeContainerStore):
 
     # pylint: disable=abstract-method
 
+    # The earliest format version, stored in-file, that this class
+    # is able to append (write).
+    _APPEND_COMPATIBLE_FORMAT_VERSION = 20230312
+
+    _FORMAT_VERSION = 20230312
+
     # The maximum number of cached attribute containers
     _MAXIMUM_CACHED_CONTAINERS = 32 * 1024
+
+    # The earliest format version, stored in-file, that this class
+    # is able to read.
+    _READ_COMPATIBLE_FORMAT_VERSION = 20230312
+
+    # The earliest format version, stored in-file, that this class
+    # is able to upgrade (write new format features).
+    _UPGRADE_COMPATIBLE_FORMAT_VERSION = 20230312
 
     def __init__(self):
         """Initializes an attribute container store with read cache."""
@@ -259,6 +315,59 @@ class AttributeContainerStoreWithReadCache(AttributeContainerStore):
 
         self._attribute_container_cache[lookup_key] = copy.deepcopy(attribute_container)
         self._attribute_container_cache.move_to_end(lookup_key, last=False)
+
+    @classmethod
+    def _CheckStorageMetadata(cls, metadata_values, check_readable_only=False):
+        """Checks the storage metadata.
+
+        Args:
+          metadata_values (dict[str, str]): metadata values per key.
+          check_readable_only (Optional[bool]): whether the store should only be
+              checked to see if it can be read. If False, the store will be checked
+              to see if it can be read and written to.
+
+        Raises:
+          OSError: if the storage metadata is not supported.
+        """
+        format_version = metadata_values.get("format_version")
+
+        if not format_version:
+            raise OSError("Missing format version.")
+
+        try:
+            format_version = int(format_version, 10)
+        except (TypeError, ValueError) as exception:
+            raise OSError(f"Invalid format version: {format_version!s}") from exception
+
+        if (
+            not check_readable_only
+            and format_version < cls._APPEND_COMPATIBLE_FORMAT_VERSION
+        ):
+            raise OSError(
+                f"Format version: {format_version:d} is too old and can no longer "
+                f"be written, minimum supported version: "
+                f"{cls._APPEND_COMPATIBLE_FORMAT_VERSION:d}"
+            )
+
+        if format_version < cls._READ_COMPATIBLE_FORMAT_VERSION:
+            raise OSError(
+                f"Format version: {format_version:d} is too old and can no longer "
+                f"be read, minimum supported version: "
+                f"{cls._READ_COMPATIBLE_FORMAT_VERSION:d}"
+            )
+
+        if format_version > cls._FORMAT_VERSION:
+            raise OSError(
+                f"Format version: {format_version:d} is too new and not yet "
+                f"supported, maximum supported version: {cls._FORMAT_VERSION:d}"
+            )
+
+        serialization_format = metadata_values.get("serialization_format")
+        if serialization_format != "json":
+            raise OSError(f"Unsupported serialization format: {serialization_format!s}")
+
+        # Ensure format_version is an integer.
+        metadata_values["format_version"] = format_version
 
     def _GetCachedAttributeContainer(self, container_type, index):
         """Retrieves a specific cached attribute container.

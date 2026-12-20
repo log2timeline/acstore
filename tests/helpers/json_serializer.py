@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for the attribute container JSON serializer."""
 
+import json
 import unittest
 
 from acstore.containers import interface as containers_interface
@@ -47,6 +48,18 @@ class AttributeContainerJSONSerializerTest(shared_test_lib.BaseTestCase):
             attribute_container
         )
         self.assertEqual(json_dict, expected_json_dict)
+
+        unregistered_container = containers_interface.AttributeContainer()
+        unregistered_container.reference = (
+            containers_interface.AttributeContainerIdentifier(
+                name="test_container", sequence_number=3
+            )
+        )
+        unregistered_json = self._TEST_SERIALIZER.ConvertAttributeContainerToJSON(
+            unregistered_container
+        )
+        self.assertEqual(unregistered_json["reference"], "test_container.3")
+        self.assertIsInstance(json.dumps(unregistered_json), str)
 
         self._TEST_MANAGER.RegisterAttributeContainer(_TestIdentifierContainer)
         schema_helper.SchemaHelper.RegisterDataType(

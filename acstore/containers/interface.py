@@ -246,10 +246,22 @@ class AttributeContainer:
                 or attribute_name in self._SERIALIZABLE_PROTECTED_ATTRIBUTES
             ):
                 if isinstance(attribute_value, dict):
-                    attribute_value = sorted(attribute_value.items())
+                    try:
+                        attribute_value = sorted(attribute_value.items())
+                    except TypeError:
+                        attribute_value = sorted(
+                            attribute_value.items(),
+                            key=lambda item: (type(item[0]).__name__, str(item[0])),
+                        )
 
                 elif isinstance(attribute_value, set):
-                    attribute_value = sorted(attribute_value)
+                    try:
+                        attribute_value = sorted(attribute_value)
+                    except TypeError:
+                        attribute_value = sorted(
+                            attribute_value,
+                            key=lambda item: (type(item).__name__, str(item)),
+                        )
 
                 elif isinstance(attribute_value, bytes):
                     attribute_value = repr(attribute_value)

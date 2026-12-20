@@ -39,6 +39,9 @@ class StorageProfilerTest(test_lib.BaseTestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
             test_profiler = profilers.StorageProfiler("test", temp_directory)
 
+            # Calling Sample before Start or after Stop must be a safe no-op.
+            test_profiler.Sample("before_start", "read", "test", 0, 0)
+
             test_profiler.Start()
 
             for _ in range(5):
@@ -50,6 +53,7 @@ class StorageProfilerTest(test_lib.BaseTestCase):
             test_profiler.Sample("untimed_profile", "read", "test", 512, 64)
 
             test_profiler.Stop()
+            test_profiler.Sample("after_stop", "write", "test", 0, 0)
 
     def testStartStop(self):
         """Tests the Start and Stop functions."""

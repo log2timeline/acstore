@@ -288,20 +288,6 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
       serialization_format (str): serialization format.
     """
 
-    _FORMAT_VERSION = 20230312
-
-    # The earliest format version, stored in-file, that this class
-    # is able to append (write).
-    _APPEND_COMPATIBLE_FORMAT_VERSION = 20230312
-
-    # The earliest format version, stored in-file, that this class
-    # is able to upgrade (write new format features).
-    _UPGRADE_COMPATIBLE_FORMAT_VERSION = 20230312
-
-    # The earliest format version, stored in-file, that this class
-    # is able to read.
-    _READ_COMPATIBLE_FORMAT_VERSION = 20230312
-
     _CREATE_METADATA_TABLE_QUERY = "CREATE TABLE metadata (key TEXT, value TEXT);"
 
     _HAS_TABLE_QUERY = (
@@ -351,59 +337,6 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
             write_cache.append(values)
 
         self._write_cache[lookup_type] = write_cache
-
-    @classmethod
-    def _CheckStorageMetadata(cls, metadata_values, check_readable_only=False):
-        """Checks the storage metadata.
-
-        Args:
-          metadata_values (dict[str, str]): metadata values per key.
-          check_readable_only (Optional[bool]): whether the store should only be
-              checked to see if it can be read. If False, the store will be checked
-              to see if it can be read and written to.
-
-        Raises:
-          OSError: if the storage metadata is not supported.
-        """
-        format_version = metadata_values.get("format_version")
-
-        if not format_version:
-            raise OSError("Missing format version.")
-
-        try:
-            format_version = int(format_version, 10)
-        except (TypeError, ValueError) as exception:
-            raise OSError(f"Invalid format version: {format_version!s}") from exception
-
-        if (
-            not check_readable_only
-            and format_version < cls._APPEND_COMPATIBLE_FORMAT_VERSION
-        ):
-            raise OSError(
-                f"Format version: {format_version:d} is too old and can no longer "
-                f"be written, minimum supported version: "
-                f"{cls._APPEND_COMPATIBLE_FORMAT_VERSION:d}"
-            )
-
-        if format_version < cls._READ_COMPATIBLE_FORMAT_VERSION:
-            raise OSError(
-                f"Format version: {format_version:d} is too old and can no longer "
-                f"be read, minimum supported version: "
-                f"{cls._READ_COMPATIBLE_FORMAT_VERSION:d}"
-            )
-
-        if format_version > cls._FORMAT_VERSION:
-            raise OSError(
-                f"Format version: {format_version:d} is too new and not yet "
-                f"supported, maximum supported version: {cls._FORMAT_VERSION:d}"
-            )
-
-        serialization_format = metadata_values.get("serialization_format")
-        if serialization_format != "json":
-            raise OSError(f"Unsupported serialization format: {serialization_format!s}")
-
-        # Ensure format_version is an integer.
-        metadata_values["format_version"] = format_version
 
     def _CommitWriteCache(self, container_type):
         """Commits the write cache for a specific type of attribute container.
@@ -491,7 +424,7 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
 
         try:
             self._cursor.execute(query)
-        except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+        except (sqlite3.DatabaseError, sqlite3.InterfaceError) as exception:
             raise OSError("Unable to query attribute container store") from exception
 
     def _EnsureContainerTypeLoaded(self, container_type):
@@ -563,7 +496,11 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
             self._cursor.execute(query, values)
             self._connection.commit()
 
-        except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+        except (
+            OverflowError,
+            sqlite3.DatabaseError,
+            sqlite3.InterfaceError,
+        ) as exception:
             raise OSError("Unable to query attribute container store") from exception
 
         finally:
@@ -631,7 +568,7 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
             try:
                 try:
                     cursor.execute(query, filter_parameters or ())
-                except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+                except (sqlite3.DatabaseError, sqlite3.InterfaceError) as exception:
                     raise OSError(
                         f"Unable to query attribute container store for container: "
                         f"{container_type:s}"
@@ -731,7 +668,7 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
 
         try:
             self._cursor.execute(query)
-        except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+        except (sqlite3.DatabaseError, sqlite3.InterfaceError) as exception:
             raise OSError("Unable to query attribute container store") from exception
 
         row = self._cursor.fetchone()
@@ -777,7 +714,7 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         """
         try:
             self._cursor.execute(self._HAS_TABLE_QUERY, (table_name,))
-        except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+        except (sqlite3.DatabaseError, sqlite3.InterfaceError) as exception:
             raise OSError("Unable to query attribute container store") from exception
 
         return bool(self._cursor.fetchone())
@@ -854,7 +791,7 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
 
         try:
             self._cursor.execute(query)
-        except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+        except (sqlite3.DatabaseError, sqlite3.InterfaceError) as exception:
             raise OSError("Unable to query attribute container store") from exception
 
         return {row[0]: row[1] for row in self._cursor.fetchall()}
@@ -871,7 +808,7 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
 
             try:
                 self._cursor.execute(query, (format_version_string,))
-            except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+            except (sqlite3.DatabaseError, sqlite3.InterfaceError) as exception:
                 raise OSError(
                     "Unable to query attribute container store"
                 ) from exception
@@ -893,12 +830,7 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         self._CommitWriteCache(container.CONTAINER_TYPE)
 
         identifier = container.GetIdentifier()
-        if (
-            not identifier
-            or not identifier.name
-            or identifier.name.lower() != container.CONTAINER_TYPE.lower()
-            or identifier.sequence_number is None
-        ):
+        if not self._IsValidContainerIdentifier(container.CONTAINER_TYPE, identifier):
             raise OSError(
                 f"Missing attribute container: {container.CONTAINER_TYPE:s} with "
                 f"identifier: {identifier!s}"
@@ -939,7 +871,11 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         try:
             self._cursor.execute(query, row_values)
             self._connection.commit()
-        except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+        except (
+            OverflowError,
+            sqlite3.DatabaseError,
+            sqlite3.InterfaceError,
+        ) as exception:
             raise OSError("Unable to query attribute container store") from exception
 
         finally:
@@ -968,7 +904,7 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         """
         try:
             self._cursor.execute(self._CREATE_METADATA_TABLE_QUERY)
-        except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+        except (sqlite3.DatabaseError, sqlite3.InterfaceError) as exception:
             raise OSError("Unable to query attribute container store") from exception
 
         self._WriteMetadataValue("format_version", f"{self._FORMAT_VERSION:d}")
@@ -986,7 +922,7 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         """
         try:
             self._cursor.execute(self._INSERT_METADATA_VALUE_QUERY, (key, value))
-        except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+        except (sqlite3.DatabaseError, sqlite3.InterfaceError) as exception:
             raise OSError("Unable to query attribute container store") from exception
 
     def _WriteNewAttributeContainer(self, container):
@@ -1134,12 +1070,7 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         """
         self._RaiseIfNotReadable()
 
-        if (
-            not identifier
-            or not identifier.name
-            or identifier.name.lower() != container_type.lower()
-            or identifier.sequence_number is None
-        ):
+        if not self._IsValidContainerIdentifier(container_type, identifier):
             return None
 
         return self.GetAttributeContainerByIndex(
@@ -1162,15 +1093,19 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         """
         self._RaiseIfNotReadable()
 
+        if index < 0:
+            return None
+
         container = self._GetCachedAttributeContainer(container_type, index)
         if container:
             return container
 
-        self._CommitWriteCache(container_type)
         self._EnsureContainerTypeLoaded(container_type)
 
-        if not self._attribute_container_sequence_numbers[container_type.lower()]:
+        if index >= self._attribute_container_sequence_numbers[container_type.lower()]:
             return None
+
+        self._CommitWriteCache(container_type)
 
         column_names, column_types = self._GetCachedSchemaColumns(container_type)
 
@@ -1186,7 +1121,7 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
 
         try:
             self._cursor.execute(query)
-        except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+        except (sqlite3.DatabaseError, sqlite3.InterfaceError) as exception:
             raise OSError("Unable to query attribute container store") from exception
 
         if self._storage_profiler:
@@ -1241,14 +1176,11 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
 
         sql_filter_expression = None
         filter_parameters = None
-        if filter_expression:
-            expression_ast = ast.parse(filter_expression, mode="eval")
-            if not isinstance(expression_ast.body, (ast.BoolOp, ast.Compare)):
-                raise TypeError(expression_ast.body)
-
+        filter_ast = self._ParseFilterExpression(filter_expression)
+        if filter_ast:
             filter_parameters = []
             sql_filter_expression = self._ast_to_sql_helper.ConvertNode(
-                expression_ast.body, parameters=filter_parameters
+                filter_ast, parameters=filter_parameters
             )
 
         return self._GetAttributeContainersWithFilter(
@@ -1266,7 +1198,11 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
 
         Returns:
           int: the number of containers of a specified type.
+
+        Raises:
+          OSError: if the attribute container store cannot be read from.
         """
+        self._RaiseIfNotReadable()
         self._EnsureContainerTypeLoaded(container_type)
         return self._attribute_container_sequence_numbers[container_type.lower()]
 
@@ -1279,7 +1215,11 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         Returns:
           bool: True if the store contains the specified type of attribute
               containers.
+
+        Raises:
+          OSError: if the attribute container store cannot be read from.
         """
+        self._RaiseIfNotReadable()
         self._EnsureContainerTypeLoaded(container_type)
         return self._attribute_container_sequence_numbers[container_type.lower()] > 0
 
@@ -1325,7 +1265,7 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
                     # Balance durability against bulk insert throughput.
                     connection.execute("PRAGMA synchronous=NORMAL")
 
-                except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+                except (sqlite3.DatabaseError, sqlite3.InterfaceError) as exception:
                     raise OSError(
                         "Unable to query attribute container store"
                     ) from exception
@@ -1367,4 +1307,5 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
                 self._connection = None
                 self._cursor = None
                 self._loaded_container_types.clear()
+                self._attribute_container_sequence_numbers.clear()
                 self._read_only = True

@@ -88,6 +88,9 @@ class StorageProfiler:
           data_size (int): size of the data read in bytes.
           compressed_data_size (int): size of the compressed data read in bytes.
         """
+        if not self._sample_file:
+            return
+
         measurements = self._profile_measurements.get(profile_name)
         if measurements:
             sample_time = measurements.start_sample_time

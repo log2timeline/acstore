@@ -46,12 +46,12 @@ class AttributeContainerJSONSerializer:
         }
 
         for attribute_name, attribute_value in attribute_container.GetAttributes():
-            data_type = schema.get(attribute_name)
-            if data_type == "AttributeContainerIdentifier" and isinstance(
+            if isinstance(
                 attribute_value, containers_interface.AttributeContainerIdentifier
             ):
                 attribute_value = attribute_value.CopyToString()
             else:
+                data_type = schema.get(attribute_name)
                 serializer = schema_helper.SchemaHelper.GetAttributeSerializer(
                     data_type, "json"
                 )
@@ -97,12 +97,9 @@ class AttributeContainerJSONSerializer:
             container_type
         )
 
-        try:
-            schema = cls._CONTAINERS_MANAGER.GetSchema(container_type)
-        except ValueError:
-            schema = {}
+        schema = cls._CONTAINERS_MANAGER.GetSchema(container_type)
 
-        supported_attribute_names = attribute_container.GetAttributeNames()
+        supported_attribute_names = set(attribute_container.GetAttributeNames())
         for attribute_name, attribute_value in json_dict.items():
             if attribute_name in ("__container_type__", "__type__"):
                 continue

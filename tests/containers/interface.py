@@ -198,6 +198,12 @@ class AttributeContainerTest(test_lib.BaseTestCase):
         self.assertIn("raw_bytes: b'\\x01\\x02'", values_string)
         self.assertIn("tags: ['alpha', 'beta']", values_string)
 
+        attribute_container.mixed_mapping = {None: 1, "a": 2}
+        attribute_container.mixed_set = {1, "a"}
+        mixed_values_string = attribute_container.GetAttributeValuesString()
+        self.assertIn("mixed_mapping: [(None, 1), ('a', 2)]", mixed_values_string)
+        self.assertIn("mixed_set: [1, 'a']", mixed_values_string)
+
     def testGetIdentifier(self):
         """Tests the GetIdentifier function."""
         attribute_container = interface.AttributeContainer()

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for the YAML-based attribute container definitions file."""
 
+import io
 import unittest
 
 from acstore import errors
@@ -142,6 +143,38 @@ class YAMLAttributeContainerDefinitionsFileTest(shared_test_lib.BaseTestCase):
                 }
             )
 
+        with self.assertRaises(errors.ParseError):
+            test_definitions_file._ReadDefinition(
+                {
+                    "name": "_",
+                    "attributes": [{"name": "path", "type": "str"}],
+                }
+            )
+
+        with self.assertRaises(errors.ParseError):
+            test_definitions_file._ReadDefinition(
+                {
+                    "name": "windows_eventlog_message_file",
+                    "attributes": [{"name": "_identifier", "type": "str"}],
+                }
+            )
+
+        with self.assertRaises(errors.ParseError):
+            test_definitions_file._ReadDefinition(
+                {
+                    "name": "windows_eventlog_message_file",
+                    "attributes": [{"name": "_hidden", "type": "str"}],
+                }
+            )
+
+        with self.assertRaises(errors.ParseError):
+            test_definitions_file._ReadDefinition(
+                {
+                    "name": "windows_eventlog_message_file",
+                    "attributes": [{"name": "path", "type": "str", "extra": "invalid"}],
+                }
+            )
+
     def testReadFromFileObject(self):
         """Tests the _ReadFromFileObject function."""
         test_file_path = self._GetTestFilePath(["definitions.yaml"])
@@ -155,6 +188,13 @@ class YAMLAttributeContainerDefinitionsFileTest(shared_test_lib.BaseTestCase):
             definitions = list(test_definitions_file._ReadFromFileObject(file_object))
 
         self.assertEqual(len(definitions), 1)
+
+        with self.assertRaises(errors.ParseError):
+            list(
+                test_definitions_file._ReadFromFileObject(
+                    io.StringIO("name: [unclosed")
+                )
+            )
 
     def testReadFromFile(self):
         """Tests the ReadFromFile function."""
