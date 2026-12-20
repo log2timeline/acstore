@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for the attribute container interface."""
 
+import ast
 import unittest
 
 from acstore.containers import interface
@@ -28,6 +29,9 @@ class AttributeContainerIdentifierTest(test_lib.BaseTestCase):
 
         identifier_string = identifier.CopyToString()
         self.assertEqual(identifier_string, f"test_container.{sequence_number:d}")
+
+        empty_identifier = interface.AttributeContainerIdentifier()
+        self.assertIsNone(empty_identifier.CopyToString())
 
 
 class AttributeContainerTest(test_lib.BaseTestCase):
@@ -184,6 +188,12 @@ class AttributeContainerTest(test_lib.BaseTestCase):
 
         self.assertNotEqual(attribute_values_string1, attribute_values_string2)
 
+        attribute_container.mapping = {"b": 2, "a": 1}
+        attribute_container.raw_bytes = b"\x01\x02"
+        values_string = attribute_container.GetAttributeValuesString()
+        self.assertIn("mapping: [('a', 1), ('b', 2)]", values_string)
+        self.assertIn("raw_bytes: b'\\x01\\x02'", values_string)
+
     def testGetIdentifier(self):
         """Tests the GetIdentifier function."""
         attribute_container = interface.AttributeContainer()
@@ -198,8 +208,24 @@ class AttributeContainerTest(test_lib.BaseTestCase):
         attribute_container.name = "value"
         attribute_container.count = -5
         attribute_container.empty = None
+        attribute_container.reference = interface.AttributeContainerIdentifier(
+            name="test_container", sequence_number=1
+        )
+
+        self.assertTrue(attribute_container.MatchesExpression(""))
+        self.assertTrue(attribute_container.MatchesExpression(None))
 
         result = attribute_container.MatchesExpression('name == "value"')
+        self.assertTrue(result)
+
+        result = attribute_container.MatchesExpression(
+            ast.parse('name == "value"', mode="eval")
+        )
+        self.assertTrue(result)
+
+        result = attribute_container.MatchesExpression(
+            ast.parse('reference == "test_container.1"', mode="eval").body
+        )
         self.assertTrue(result)
 
         result = attribute_container.MatchesExpression('name == "bogus"')
@@ -217,6 +243,23 @@ class AttributeContainerTest(test_lib.BaseTestCase):
             '(name == "other" or name == "value") and count == -5'
         )
         self.assertTrue(result)
+
+        with self.assertRaises(TypeError):
+            attribute_container.MatchesExpression(123)
+
+        with self.assertRaises(TypeError):
+            attribute_container.MatchesExpression("1 == 1 == 1")
+
+        with self.assertRaises(TypeError):
+            attribute_container.MatchesExpression("count < 0")
+
+        with self.assertRaises(TypeError):
+            attribute_container.MatchesExpression("not count")
+
+        with self.assertRaises(TypeError):
+            attribute_container.MatchesExpression(
+                ast.BoolOp(op=ast.BitAnd(), values=[])
+            )
 
         with self.assertRaises(TypeError):
             attribute_container.MatchesExpression(

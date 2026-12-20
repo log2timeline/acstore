@@ -106,6 +106,34 @@ class AttributeContainersManagerTest(shared_test_lib.BaseTestCase):
             len(self._TEST_MANAGER._attribute_container_classes), number_of_classes
         )
 
+        with self.assertRaises(KeyError):
+            self._TEST_MANAGER.DeregisterAttributeContainer(
+                shared_test_lib.TestAttributeContainer
+            )
+
+    def testRegisterAttributeContainers(self):
+        """Tests the RegisterAttributeContainers function."""
+        number_of_classes = len(self._TEST_MANAGER._attribute_container_classes)
+
+        self._TEST_MANAGER.RegisterAttributeContainers(
+            [shared_test_lib.TestAttributeContainer]
+        )
+
+        try:
+            self.assertEqual(
+                len(self._TEST_MANAGER._attribute_container_classes),
+                number_of_classes + 1,
+            )
+
+        finally:
+            self._TEST_MANAGER.DeregisterAttributeContainer(
+                shared_test_lib.TestAttributeContainer
+            )
+
+        self.assertEqual(
+            len(self._TEST_MANAGER._attribute_container_classes), number_of_classes
+        )
+
     def testMixedCaseContainerType(self):
         """Tests lookup of a container registered with a mixed-case type name."""
         self._TEST_MANAGER.RegisterAttributeContainer(_TestMixedCaseContainer)

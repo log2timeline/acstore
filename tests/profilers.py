@@ -58,6 +58,8 @@ class StorageProfilerTest(test_lib.BaseTestCase):
                 test_profiler.StopTiming("test_profile")
                 test_profiler.Sample("test_profile", "read", "test", 1024, 128)
 
+            test_profiler.Sample("untimed_profile", "read", "test", 512, 64)
+
             test_profiler.Stop()
 
 

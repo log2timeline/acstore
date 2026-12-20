@@ -92,6 +92,15 @@ class AttributeContainerStoreWithReadCacheTest(test_lib.BaseTestCase):
                 )
             )
 
+            # Inserting a new key at capacity evicts the least-recently-used entry.
+            test_store._CacheAttributeContainerByIndex(attribute_container, 2)
+            self.assertEqual(len(test_store._attribute_container_cache), 2)
+            self.assertIsNone(
+                test_store._GetCachedAttributeContainer(
+                    attribute_container.CONTAINER_TYPE, 0
+                )
+            )
+
     def testGetCachedAttributeContainer(self):
         """Tests the _GetCachedAttributeContainer function."""
         attribute_container = test_lib.TestAttributeContainer()
