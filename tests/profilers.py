@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for the profiler classes."""
 
+import tempfile
 import time
 import unittest
 
@@ -16,7 +17,14 @@ class CPUTimeMeasurementTest(test_lib.BaseTestCase):
         """Tests the SampleStart and SampleStop functions."""
         cpu_measurement = profilers.CPUTimeMeasurement()
         cpu_measurement.SampleStart()
+        time.sleep(0.01)
         cpu_measurement.SampleStop()
+        first_total = cpu_measurement.total_cpu_time
+        self.assertGreater(first_total, 0)
+
+        time.sleep(0.01)
+        cpu_measurement.SampleStop()
+        self.assertEqual(cpu_measurement.total_cpu_time, first_total)
 
 
 class StorageProfilerTest(test_lib.BaseTestCase):
@@ -26,21 +34,9 @@ class StorageProfilerTest(test_lib.BaseTestCase):
         """Tests the IsSupported function."""
         self.assertTrue(profilers.StorageProfiler.IsSupported())
 
-    def testStartStop(self):
-        """Tests the Start and Stop functions."""
-        with test_lib.TempDirectory() as temp_directory:
-            test_profiler = profilers.StorageProfiler("test", temp_directory)
-
-            setattr(test_profiler, "_FILENAME_PREFIX", "test")
-            setattr(test_profiler, "_FILE_HEADER", "test")
-
-            test_profiler.Start()
-
-            test_profiler.Stop()
-
     def testSample(self):
         """Tests the Sample function."""
-        with test_lib.TempDirectory() as temp_directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
             test_profiler = profilers.StorageProfiler("test", temp_directory)
 
             test_profiler.Start()
@@ -51,6 +47,25 @@ class StorageProfilerTest(test_lib.BaseTestCase):
                 test_profiler.StopTiming("test_profile")
                 test_profiler.Sample("test_profile", "read", "test", 1024, 128)
 
+            test_profiler.Sample("untimed_profile", "read", "test", 512, 64)
+
+            test_profiler.Stop()
+
+    def testStartStop(self):
+        """Tests the Start and Stop functions."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_profiler = profilers.StorageProfiler("test", temp_directory)
+
+            # Calling Stop before Start should be a safe no-op.
+            test_profiler.Stop()
+
+            setattr(test_profiler, "_FILENAME_PREFIX", "test")
+            setattr(test_profiler, "_FILE_HEADER", "test")
+
+            test_profiler.Start()
+            test_profiler.Start()
+
+            test_profiler.Stop()
             test_profiler.Stop()
 
 

@@ -3,10 +3,27 @@
 
 import unittest
 
+from acstore.containers import interface as containers_interface
 from acstore.containers import manager
 from acstore.helpers import json_serializer
+from acstore.helpers import schema as schema_helper
 
 from tests import test_lib as shared_test_lib
+
+
+class _TestIdentifierContainer(containers_interface.AttributeContainer):
+    """Attribute container with identifier and custom attributes for testing."""
+
+    CONTAINER_TYPE = "test_identifier_container"
+
+    SCHEMA = {"pair": "test.JSONPair", "reference": "AttributeContainerIdentifier"}
+
+    def __init__(self):
+        """Initializes an attribute container."""
+        super().__init__()
+        self.pair = None
+        self.reference = None
+        self.tags = None
 
 
 class AttributeContainerJSONSerializerTest(shared_test_lib.BaseTestCase):
@@ -30,6 +47,34 @@ class AttributeContainerJSONSerializerTest(shared_test_lib.BaseTestCase):
             attribute_container
         )
         self.assertEqual(json_dict, expected_json_dict)
+
+        self._TEST_MANAGER.RegisterAttributeContainer(_TestIdentifierContainer)
+        schema_helper.SchemaHelper.RegisterDataType(
+            "test.JSONPair", {"json": shared_test_lib.TestPairJSONAttributeSerializer()}
+        )
+        try:
+            container = _TestIdentifierContainer()
+            container.reference = containers_interface.AttributeContainerIdentifier(
+                name="test_container", sequence_number=7
+            )
+            container.pair = ("a", "b")
+            container.tags = {"tag1"}
+
+            json_dict = self._TEST_SERIALIZER.ConvertAttributeContainerToJSON(container)
+            self.assertEqual(
+                json_dict,
+                {
+                    "__container_type__": "test_identifier_container",
+                    "__type__": "AttributeContainer",
+                    "pair": {"first": "a", "second": "b"},
+                    "reference": "test_container.7",
+                    "tags": ["tag1"],
+                },
+            )
+
+        finally:
+            schema_helper.SchemaHelper.DeregisterDataType("test.JSONPair")
+            self._TEST_MANAGER.DeregisterAttributeContainer(_TestIdentifierContainer)
 
     def testConvertJSONToAttributeContainer(self):
         """Tests the ConvertJSONToAttributeContainer function."""
@@ -56,6 +101,39 @@ class AttributeContainerJSONSerializerTest(shared_test_lib.BaseTestCase):
         self.assertIsNotNone(attribute_container)
         self.assertEqual(attribute_container.CONTAINER_TYPE, "test_container")
         self.assertEqual(attribute_container.attribute, "MyAttribute")
+
+        self._TEST_MANAGER.RegisterAttributeContainer(_TestIdentifierContainer)
+        schema_helper.SchemaHelper.RegisterDataType(
+            "test.JSONPair", {"json": shared_test_lib.TestPairJSONAttributeSerializer()}
+        )
+        try:
+            null_reference_json = {
+                "__container_type__": "test_identifier_container",
+                "__type__": "AttributeContainer",
+                "reference": None,
+                "unknown_attribute": "ignored",
+            }
+            container = self._TEST_SERIALIZER.ConvertJSONToAttributeContainer(
+                null_reference_json
+            )
+            self.assertIsNone(container.reference)
+            self.assertFalse(hasattr(container, "unknown_attribute"))
+
+            populated_json = {
+                "__container_type__": "test_identifier_container",
+                "__type__": "AttributeContainer",
+                "pair": {"first": "a", "second": "b"},
+                "reference": "test_container.7",
+            }
+            container = self._TEST_SERIALIZER.ConvertJSONToAttributeContainer(
+                populated_json
+            )
+            self.assertEqual(container.pair, ("a", "b"))
+            self.assertEqual(container.reference.CopyToString(), "test_container.7")
+
+        finally:
+            schema_helper.SchemaHelper.DeregisterDataType("test.JSONPair")
+            self._TEST_MANAGER.DeregisterAttributeContainer(_TestIdentifierContainer)
 
 
 if __name__ == "__main__":

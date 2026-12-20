@@ -40,6 +40,9 @@ class SchemaHelperTest(shared_test_lib.BaseTestCase):
 
         self.assertEqual(len(schema.SchemaHelper._data_types), number_of_data_types)
 
+        with self.assertRaises(KeyError):
+            schema.SchemaHelper.DeregisterDataType("test")
+
     def testRegisterDataTypes(self):
         """Tests the RegisterDataTypes function."""
         number_of_data_types = len(schema.SchemaHelper._data_types)

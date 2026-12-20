@@ -1,13 +1,12 @@
 """Functions and classes for testing."""
 
 import os
-import shutil
-import tempfile
 import unittest
 
+from acstore import interface
 from acstore.containers import interface as containers_interface
 
-# The path to top of the dfWinReg source tree.
+# The path to top of the ACStore source tree.
 PROJECT_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # The paths below are all derived from the project path directory.
@@ -31,6 +30,32 @@ class TestAttributeContainer(containers_interface.AttributeContainer):
         """Initializes an attribute container."""
         super().__init__()
         self.attribute = None
+
+
+class TestPairJSONAttributeSerializer(interface.AttributeSerializer):
+    """JSON attribute serializer for pair tuples for testing purposes."""
+
+    def DeserializeValue(self, value):
+        """Deserializes a value.
+
+        Args:
+          value (dict[str, str]): serialized value.
+
+        Returns:
+          tuple[str, str]: runtime value.
+        """
+        return (value["first"], value["second"])
+
+    def SerializeValue(self, value):
+        """Serializes a value.
+
+        Args:
+          value (tuple[str, str]): runtime value.
+
+        Returns:
+          dict[str, str]: serialized value.
+        """
+        return {"first": value[0], "second": value[1]}
 
 
 class BaseTestCase(unittest.TestCase):
@@ -64,21 +89,3 @@ class BaseTestCase(unittest.TestCase):
         if not os.path.exists(path):
             filename = os.path.basename(path)
             raise unittest.SkipTest(f"missing test file: {filename:s}")
-
-
-class TempDirectory:
-    """Class that implements a temporary directory."""
-
-    def __init__(self):
-        """Initializes a temporary directory."""
-        super().__init__()
-        self.name = ""
-
-    def __enter__(self):
-        """Make this work with the 'with' statement."""
-        self.name = tempfile.mkdtemp()
-        return self.name
-
-    def __exit__(self, exception_type, value, traceback):
-        """Make this work with the 'with' statement."""
-        shutil.rmtree(self.name, True)

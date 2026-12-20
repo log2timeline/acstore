@@ -5,6 +5,7 @@ import itertools
 import json
 import os
 import pathlib
+import re
 import sqlite3
 
 from acstore import interface
@@ -21,11 +22,13 @@ class PythonAST2SQLHelper:
 
     _UNARY_OPERATORS = {ast.UAdd: "", ast.USub: "-"}
 
-    def _ConvertBoolOperation(self, ast_node):
+    def _ConvertBoolOperation(self, ast_node, parameters=None):
         """Converts an AST boolean operation node to SQL.
 
         Args:
-          ast_node (ast.Node): AST node.
+          ast_node (ast.AST): AST node.
+          parameters (Optional[list[object]]): list to collect bound SQL
+              parameters into. If None, values are formatted as SQL literals.
 
         Returns:
           str: SQL statement.
@@ -37,13 +40,23 @@ class PythonAST2SQLHelper:
         if sql_operator is None:
             raise TypeError(ast_node)
 
-        return sql_operator.join([self.ConvertNode(value) for value in ast_node.values])
+        values = []
+        for value in ast_node.values:
+            if not isinstance(value, (ast.BoolOp, ast.Compare)):
+                raise TypeError(value)
 
-    def _ConvertCompare(self, ast_node):
+            values.append(self.ConvertNode(value, parameters=parameters))
+
+        sql_expression = sql_operator.join(values)
+        return f"({sql_expression:s})"
+
+    def _ConvertCompare(self, ast_node, parameters=None):
         """Converts an AST compare node to SQL.
 
         Args:
-          ast_node (ast.Node): AST node.
+          ast_node (ast.AST): AST node.
+          parameters (Optional[list[object]]): list to collect bound SQL
+              parameters into. If None, values are formatted as SQL literals.
 
         Returns:
           str: SQL statement.
@@ -61,22 +74,54 @@ class PythonAST2SQLHelper:
         if len(ast_node.comparators) != 1:
             raise TypeError(ast_node)
 
-        sql_left = self.ConvertNode(ast_node.left)
-        sql_right = self.ConvertNode(ast_node.comparators[0])
+        sql_left = self.ConvertNode(ast_node.left, parameters=parameters)
+        sql_right = self.ConvertNode(ast_node.comparators[0], parameters=parameters)
 
         return sql_operator.join([sql_left, sql_right])
 
-    def _ConvertUnaryOperation(self, ast_node):
+    def _ConvertConstant(self, ast_node, parameters=None):
+        """Converts an AST constant node to SQL.
+
+        Args:
+          ast_node (ast.AST): AST node.
+          parameters (Optional[list[object]]): list to collect bound SQL
+              parameters into. If None, values are formatted as SQL literals.
+
+        Returns:
+          str: SQL statement or parameter placeholder.
+
+        Raises:
+          TypeError: if the type of constant is not supported.
+        """
+        value = ast_node.value
+        if isinstance(value, bool):
+            value = int(value)
+        elif not isinstance(value, (int, float, str)):
+            raise TypeError(ast_node)
+
+        if parameters is not None:
+            parameters.append(value)
+            return "?"
+
+        if isinstance(value, str):
+            escaped_value = value.replace("'", "''")
+            return f"'{escaped_value:s}'"
+
+        return str(value)
+
+    def _ConvertUnaryOperation(self, ast_node, parameters=None):
         """Converts an AST unary operation node to SQL.
 
         Only unary plus and minus applied to a numeric constant are supported,
         such as the negative numbers in a filter expression.
 
         Args:
-          ast_node (ast.Node): AST node.
+          ast_node (ast.AST): AST node.
+          parameters (Optional[list[object]]): list to collect bound SQL
+              parameters into. If None, values are formatted as SQL literals.
 
         Returns:
-          str: SQL statement.
+          str: SQL statement or parameter placeholder.
 
         Raises:
           TypeError: if the type of node is not supported.
@@ -94,25 +139,28 @@ class PythonAST2SQLHelper:
         ):
             raise TypeError(ast_node)
 
+        if parameters is not None:
+            value = -operand.value if sql_operator == "-" else operand.value
+            parameters.append(value)
+            return "?"
+
         return f"{sql_operator:s}{operand.value!s}"
 
     _CONVERT_METHODS = {
         ast.BoolOp: _ConvertBoolOperation,
         ast.Compare: _ConvertCompare,
-        ast.Constant: lambda _, ast_node: (
-            f'"{ast_node.value:s}"'
-            if isinstance(ast_node.value, str)
-            else str(ast_node.value)
-        ),
-        ast.Name: lambda _, ast_node: ast_node.id,
+        ast.Constant: _ConvertConstant,
+        ast.Name: lambda _, ast_node, parameters=None: f"`{ast_node.id:s}`",
         ast.UnaryOp: _ConvertUnaryOperation,
     }
 
-    def ConvertNode(self, ast_node):
+    def ConvertNode(self, ast_node, parameters=None):
         """Converts an AST node to SQL.
 
         Args:
-          ast_node (ast.Node): AST node.
+          ast_node (ast.AST): AST node.
+          parameters (Optional[list[object]]): list to collect bound SQL
+              parameters into. If None, values are formatted as SQL literals.
 
         Returns:
           str: SQL statement.
@@ -120,33 +168,23 @@ class PythonAST2SQLHelper:
         Raises:
           TypeError: if the type of node is not supported.
         """
-        convert_methods = self._CONVERT_METHODS.get(type(ast_node))
-        if convert_methods is None:
+        convert_method = self._CONVERT_METHODS.get(type(ast_node))
+        if convert_method is None:
             raise TypeError(ast_node)
 
-        return convert_methods(self, ast_node)
+        return convert_method(self, ast_node, parameters=parameters)
 
 
 class SQLiteSchemaHelper:
     """SQLite schema helper."""
 
     _MAPPINGS = {
+        "AttributeContainerIdentifier": "TEXT",
         "bool": "INTEGER",
         "int": "INTEGER",
         "str": "TEXT",
         "timestamp": "BIGINT",
     }
-
-    def GetStorageDataType(self, data_type):
-        """Retrieves the storage data type.
-
-        Args:
-          data_type (str): schema data type.
-
-        Returns:
-          str: corresponding SQLite data type.
-        """
-        return self._MAPPINGS.get(data_type, "TEXT")
 
     def DeserializeValue(self, data_type, value):
         """Deserializes a value.
@@ -177,10 +215,24 @@ class SQLiteSchemaHelper:
                 serializer = schema_helper.SchemaHelper.GetAttributeSerializer(
                     data_type, "json"
                 )
+                if not serializer:
+                    raise OSError(f"Unsupported data type: {data_type:s}")
+
                 json_dict = json.loads(value)
                 value = serializer.DeserializeValue(json_dict)
 
         return value
+
+    def GetStorageDataType(self, data_type):
+        """Retrieves the storage data type.
+
+        Args:
+          data_type (str): schema data type.
+
+        Returns:
+          str: corresponding SQLite data type.
+        """
+        return self._MAPPINGS.get(data_type, "TEXT")
 
     def SerializeValue(self, data_type, value):
         """Serializes a value.
@@ -211,6 +263,8 @@ class SQLiteSchemaHelper:
                 serializer = schema_helper.SchemaHelper.GetAttributeSerializer(
                     data_type, "json"
                 )
+                if not serializer:
+                    raise OSError(f"Unsupported data type: {data_type:s}")
 
                 # JSON will not serialize certain runtime types like set, therefore
                 # these are cast to list first.
@@ -218,6 +272,9 @@ class SQLiteSchemaHelper:
                     value = list(value)
 
                 json_dict = serializer.SerializeValue(value)
+                if isinstance(json_dict, set):
+                    json_dict = list(json_dict)
+
                 return json.dumps(json_dict)
 
         return value
@@ -248,8 +305,11 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
     _CREATE_METADATA_TABLE_QUERY = "CREATE TABLE metadata (key TEXT, value TEXT);"
 
     _HAS_TABLE_QUERY = (
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '{0:s}'"
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND "
+        "lower(name) = lower(?)"
     )
+
+    _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
     _INSERT_METADATA_VALUE_QUERY = "INSERT INTO metadata (key, value) VALUES (?, ?)"
 
@@ -259,9 +319,11 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         """Initializes a SQLite attribute container store."""
         super().__init__()
         self._ast_to_sql_helper = PythonAST2SQLHelper()
+        self._cached_schemas = {}
         self._connection = None
         self._cursor = None
         self._is_open = False
+        self._loaded_container_types = set()
         self._read_only = True
         self._schema_helper = SQLiteSchemaHelper()
         self._write_cache = {}
@@ -277,16 +339,21 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
           column_names (list[str]): names of the columns.
           values (list[str]): values for each of the columns.
         """
-        write_cache = self._write_cache.get(container_type, [column_names])
-        write_cache.append(values)
-
-        if len(write_cache) >= self._MAXIMUM_WRITE_CACHE_SIZE:
-            self._FlushWriteCache(container_type, write_cache)
+        lookup_type = container_type.lower()
+        write_cache = self._write_cache.get(lookup_type)
+        if write_cache is None:
             write_cache = [column_names]
 
-        self._write_cache[container_type] = write_cache
+        if len(write_cache) + 1 >= self._MAXIMUM_WRITE_CACHE_SIZE:
+            self._FlushWriteCache(container_type, write_cache + [values])
+            write_cache = [column_names]
+        else:
+            write_cache.append(values)
 
-    def _CheckStorageMetadata(self, metadata_values, check_readable_only=False):
+        self._write_cache[lookup_type] = write_cache
+
+    @classmethod
+    def _CheckStorageMetadata(cls, metadata_values, check_readable_only=False):
         """Checks the storage metadata.
 
         Args:
@@ -310,25 +377,25 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
 
         if (
             not check_readable_only
-            and format_version < self._APPEND_COMPATIBLE_FORMAT_VERSION
+            and format_version < cls._APPEND_COMPATIBLE_FORMAT_VERSION
         ):
             raise OSError(
                 f"Format version: {format_version:d} is too old and can no longer "
                 f"be written, minimum supported version: "
-                f"{self._APPEND_COMPATIBLE_FORMAT_VERSION:d}"
+                f"{cls._APPEND_COMPATIBLE_FORMAT_VERSION:d}"
             )
 
-        if format_version < self._READ_COMPATIBLE_FORMAT_VERSION:
+        if format_version < cls._READ_COMPATIBLE_FORMAT_VERSION:
             raise OSError(
                 f"Format version: {format_version:d} is too old and can no longer "
                 f"be read, minimum supported version: "
-                f"{self._READ_COMPATIBLE_FORMAT_VERSION:d}"
+                f"{cls._READ_COMPATIBLE_FORMAT_VERSION:d}"
             )
 
-        if format_version > self._FORMAT_VERSION:
+        if format_version > cls._FORMAT_VERSION:
             raise OSError(
                 f"Format version: {format_version:d} is too new and not yet "
-                f"supported, minimum supported version: {self._FORMAT_VERSION:d}"
+                f"supported, maximum supported version: {cls._FORMAT_VERSION:d}"
             )
 
         serialization_format = metadata_values.get("serialization_format")
@@ -344,49 +411,29 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         Args:
           container_type (str): attribute container type.
         """
-        write_cache = self._write_cache.get(container_type, [])
+        lookup_type = container_type.lower()
+        write_cache = self._write_cache.get(lookup_type, [])
         if len(write_cache) > 1:
             self._FlushWriteCache(container_type, write_cache)
-            del self._write_cache[container_type]
-
-    def _CreateAttributeContainerTable(self, container_type):
-        """Creates a table for a specific attribute container type.
-
-        Args:
-          container_type (str): attribute container type.
-
-        Raises:
-          OSError: when there is an error querying the attribute container store
-              or if an unsupported attribute container is provided.
-        """
-        schema = self._GetAttributeContainerSchema(container_type)
-        if not schema:
-            raise OSError(f"Unsupported attribute container type: {container_type:s}")
-
-        column_definitions = ["_identifier INTEGER PRIMARY KEY AUTOINCREMENT"]
-
-        for name, data_type in sorted(schema.items()):
-            data_type = self._schema_helper.GetStorageDataType(data_type)
-            column_definitions.append(f"{name:s} {data_type:s}")
-
-        column_definitions = ", ".join(column_definitions)
-        query = f"CREATE TABLE {container_type:s} ({column_definitions:s});"
-
-        try:
-            self._cursor.execute(query)
-        except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
-            raise OSError("Unable to query attribute container store") from exception
+            del self._write_cache[lookup_type]
 
     def _CreateAttributeContainerFromRow(
-        self, container_type, column_names, row, first_column_index
+        self,
+        container_type,
+        column_names,
+        row,
+        first_column_index,
+        column_types=None,
     ):
         """Creates an attribute container of a row in the database.
 
         Args:
           container_type (str): attribute container type.
           column_names (list[str]): names of the columns selected.
-          row (sqlite.Row): row as a result from a SELECT query.
+          row (sqlite3.Row): row as a result from a SELECT query.
           first_column_index (int): index of the first column in row.
+          column_types (Optional[list[tuple[str, str]]]): pre-resolved column name
+              and data type pairs.
 
         Returns:
           AttributeContainer: attribute container.
@@ -395,16 +442,16 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
           OSError: when there is an error querying the attribute container store
               or if an unsupported attribute container is provided.
         """
-        schema = self._GetAttributeContainerSchema(container_type)
-        if not schema:
-            raise OSError(f"Unsupported attribute container type: {container_type:s}")
+        if column_types is None:
+            _, default_column_types = self._GetCachedSchemaColumns(container_type)
+            schema = dict(default_column_types)
+            column_types = [(name, schema[name]) for name in column_names]
 
         container = self._containers_manager.CreateAttributeContainer(container_type)
 
-        for column_index, name in enumerate(column_names):
+        for column_index, (name, data_type) in enumerate(column_types):
             row_value = row[first_column_index + column_index]
             if row_value is not None:
-                data_type = schema[name]
                 try:
                     attribute_value = self._schema_helper.DeserializeValue(
                         data_type, row_value
@@ -418,6 +465,54 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
                 setattr(container, name, attribute_value)
 
         return container
+
+    def _CreateAttributeContainerTable(self, container_type):
+        """Creates a table for a specific attribute container type.
+
+        Args:
+          container_type (str): attribute container type.
+
+        Raises:
+          OSError: when there is an error querying the attribute container store
+              or if an unsupported attribute container is provided.
+        """
+        _, column_types = self._GetCachedSchemaColumns(container_type)
+
+        column_definitions = ["_identifier INTEGER PRIMARY KEY AUTOINCREMENT"]
+
+        for name, data_type in column_types:
+            quoted_name = self._QuoteIdentifier(name)
+            storage_data_type = self._schema_helper.GetStorageDataType(data_type)
+            column_definitions.append(f"{quoted_name:s} {storage_data_type:s}")
+
+        quoted_table_name = self._QuoteIdentifier(container_type)
+        column_definitions_string = ", ".join(column_definitions)
+        query = f"CREATE TABLE {quoted_table_name:s} ({column_definitions_string:s});"
+
+        try:
+            self._cursor.execute(query)
+        except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+            raise OSError("Unable to query attribute container store") from exception
+
+    def _EnsureContainerTypeLoaded(self, container_type):
+        """Ensures the sequence number for a container type is initialized.
+
+        Args:
+          container_type (str): attribute container type.
+        """
+        lookup_type = container_type.lower()
+        if (
+            lookup_type not in self._loaded_container_types
+            and lookup_type not in self._attribute_container_sequence_numbers
+        ):
+            if self._is_open and self._cursor:
+                next_sequence_number = self._GetNumberOfAttributeContainerRows(
+                    container_type
+                )
+                self._SetAttributeContainerNextSequenceNumber(
+                    container_type, next_sequence_number
+                )
+                self._loaded_container_types.add(lookup_type)
 
     def _Flush(self):
         """Ensures cached data is written to file.
@@ -444,16 +539,19 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         Raises:
           OSError: when there is an error querying the attribute container store.
         """
-        column_names = write_cache.pop(0)
+        column_names = write_cache[0]
+        rows = write_cache[1:]
 
         value_statement = ",".join(["?"] * len(column_names))
         value_statement = f"({value_statement:s})"
-        values_statement = ", ".join([value_statement] * len(write_cache))
+        values_statement = ", ".join([value_statement] * len(rows))
 
-        column_names_string = ", ".join(column_names)
+        quoted_table_name = self._QuoteIdentifier(container_type)
+        quoted_column_names = [self._QuoteIdentifier(name) for name in column_names]
+        column_names_string = ", ".join(quoted_column_names)
 
         query = (
-            f"INSERT INTO {container_type:s} ({column_names_string:s}) "
+            f"INSERT INTO {quoted_table_name:s} ({column_names_string:s}) "
             f"VALUES {values_statement:s}"
         )
 
@@ -461,8 +559,9 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
             self._storage_profiler.StartTiming("write_new")
 
         try:
-            values = list(itertools.chain(*write_cache))
+            values = list(itertools.chain(*rows))
             self._cursor.execute(query, values)
+            self._connection.commit()
 
         except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
             raise OSError("Unable to query attribute container store") from exception
@@ -471,8 +570,16 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
             if self._storage_profiler:
                 self._storage_profiler.StopTiming("write_new")
 
+        if self._storage_profiler:
+            self._storage_profiler.Sample("write_new", "write", container_type, 0, 0)
+
     def _GetAttributeContainersWithFilter(
-        self, container_type, column_names=None, filter_expression=None, order_by=None
+        self,
+        container_type,
+        column_names=None,
+        filter_expression=None,
+        filter_parameters=None,
+        order_by=None,
     ):
         """Retrieves a specific type of stored attribute containers.
 
@@ -480,6 +587,8 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
           container_type (str): attribute container type.
           column_names (Optional[list[str]]): names of the columns to retrieve.
           filter_expression (Optional[str]): SQL expression to filter results by.
+          filter_parameters (Optional[list[object]]): bound parameters for the
+              filter expression.
           order_by (Optional[str]): name of a column to order the results by.
 
         Yields:
@@ -489,61 +598,113 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
           OSError: when there is an error querying the attribute container store.
         """
         self._CommitWriteCache(container_type)
+        self._EnsureContainerTypeLoaded(container_type)
 
-        if self._attribute_container_sequence_numbers[container_type]:
-            column_names_string = ", ".join(column_names)
+        if self._attribute_container_sequence_numbers[container_type.lower()]:
+            default_column_names, default_column_types = self._GetCachedSchemaColumns(
+                container_type
+            )
+            if column_names is None:
+                column_names = default_column_names
+                column_types = default_column_types
+            else:
+                schema = dict(default_column_types)
+                column_types = [(name, schema[name]) for name in column_names]
+
+            quoted_table_name = self._QuoteIdentifier(container_type)
+            quoted_column_names = [self._QuoteIdentifier(name) for name in column_names]
+            column_names_string = ", ".join(quoted_column_names)
 
             query = (
                 f"SELECT _identifier, {column_names_string:s} "
-                f"FROM {container_type:s}"
+                f"FROM {quoted_table_name:s}"
             )
             if filter_expression:
                 query = " WHERE ".join([query, filter_expression])
             if order_by:
-                query = " ORDER BY ".join([query, order_by])
+                quoted_order_by = self._QuoteIdentifier(order_by)
+                query = " ORDER BY ".join([query, quoted_order_by])
 
             # Use a local cursor to prevent another query interrupting the generator.
             cursor = self._connection.cursor()
 
             try:
-                cursor.execute(query)
-            except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
-                raise OSError(
-                    f"Unable to query attribute container store for container: "
-                    f"{container_type:s}"
-                ) from exception
+                try:
+                    cursor.execute(query, filter_parameters or ())
+                except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+                    raise OSError(
+                        f"Unable to query attribute container store for container: "
+                        f"{container_type:s}"
+                    ) from exception
 
-            if self._storage_profiler:
-                self._storage_profiler.StartTiming("get_containers")
+                while True:
+                    if self._storage_profiler:
+                        self._storage_profiler.StartTiming("get_containers")
 
-            try:
-                row = cursor.fetchone()
+                    try:
+                        row = cursor.fetchone()
+
+                    finally:
+                        if self._storage_profiler:
+                            self._storage_profiler.StopTiming("get_containers")
+
+                    if self._storage_profiler:
+                        self._storage_profiler.Sample(
+                            "get_containers", "read", container_type, 0, 0
+                        )
+
+                    if not row:
+                        break
+
+                    container = self._CreateAttributeContainerFromRow(
+                        container_type,
+                        column_names,
+                        row,
+                        1,
+                        column_types=column_types,
+                    )
+
+                    identifier = containers_interface.AttributeContainerIdentifier(
+                        name=container_type, sequence_number=row[0]
+                    )
+                    container.SetIdentifier(identifier)
+
+                    yield container
 
             finally:
-                if self._storage_profiler:
-                    self._storage_profiler.StopTiming("get_containers")
-
-            while row:
-                container = self._CreateAttributeContainerFromRow(
-                    container_type, column_names, row, 1
-                )
-
-                identifier = containers_interface.AttributeContainerIdentifier(
-                    name=container_type, sequence_number=row[0]
-                )
-                container.SetIdentifier(identifier)
-
-                yield container
-
-                if self._storage_profiler:
-                    self._storage_profiler.StartTiming("get_containers")
-
                 try:
-                    row = cursor.fetchone()
+                    cursor.close()
+                except sqlite3.ProgrammingError:
+                    pass
 
-                finally:
-                    if self._storage_profiler:
-                        self._storage_profiler.StopTiming("get_containers")
+    def _GetCachedSchemaColumns(self, container_type):
+        """Retrieves cached sorted column names and types for a container type.
+
+        Args:
+          container_type (str): attribute container type.
+
+        Returns:
+          tuple[list[str], list[tuple[str, str]]]: sorted column names and
+              column name/data type pairs.
+
+        Raises:
+          OSError: if the attribute container type is not supported.
+        """
+        lookup_type = container_type.lower()
+        cached_schema = self._cached_schemas.get(lookup_type)
+        if cached_schema is None:
+            schema = self._GetAttributeContainerSchema(container_type)
+            if not schema:
+                raise OSError(
+                    f"Unsupported attribute container type: {container_type:s}"
+                )
+
+            column_types = sorted(schema.items())
+            column_names = [name for name, _ in column_types]
+            cached_schema = (column_names, column_types)
+            self._cached_schemas[lookup_type] = cached_schema
+
+        return cached_schema
 
     def _GetNumberOfAttributeContainerRows(self, container_type):
         """Retrieves the number of attribute container rows.
@@ -565,7 +726,8 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         # Note that this is SQLite specific, and will give inaccurate results if
         # there are DELETE commands run on the table. acstore does not run any
         # DELETE commands.
-        query = f"SELECT MAX(_ROWID_) FROM {container_type:s} LIMIT 1"
+        quoted_table_name = self._QuoteIdentifier(container_type)
+        query = f"SELECT MAX(_ROWID_) FROM {quoted_table_name:s} LIMIT 1"
 
         try:
             self._cursor.execute(query)
@@ -578,6 +740,29 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
 
         return row[0] or 0
 
+    @classmethod
+    def _GetSQLiteURI(cls, path, read_only=False):
+        """Builds a SQLite file URI for a path.
+
+        Args:
+          path (str): absolute path to the SQLite file.
+          read_only (Optional[bool]): True if the URI should request read-only
+              mode.
+
+        Returns:
+          str: SQLite file URI or None if the path cannot be represented as a
+              URI.
+        """
+        try:
+            path_uri = pathlib.Path(path).as_uri()
+        except ValueError:
+            return None
+
+        if read_only:
+            path_uri = f"{path_uri:s}?mode=ro"
+
+        return path_uri
+
     def _HasTable(self, table_name):
         """Determines if a specific table exists.
 
@@ -585,19 +770,35 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
           table_name (str): name of the table.
 
         Returns:
-          bool: True if the table exists, false otherwise.
+          bool: True if the table exists, False otherwise.
 
         Raises:
           OSError: when there is an error querying the attribute container store.
         """
-        query = self._HAS_TABLE_QUERY.format(table_name)
-
         try:
-            self._cursor.execute(query)
+            self._cursor.execute(self._HAS_TABLE_QUERY, (table_name,))
         except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
             raise OSError("Unable to query attribute container store") from exception
 
         return bool(self._cursor.fetchone())
+
+    @classmethod
+    def _QuoteIdentifier(cls, identifier):
+        """Validates and quotes a SQLite identifier.
+
+        Args:
+          identifier (str): table or column identifier.
+
+        Returns:
+          str: backtick-quoted SQLite identifier.
+
+        Raises:
+          OSError: if the identifier is not a valid SQL identifier.
+        """
+        if not isinstance(identifier, str) or not cls._IDENTIFIER_RE.match(identifier):
+            raise OSError(f"Invalid SQL identifier: {identifier!s}")
+
+        return f"`{identifier:s}`"
 
     def _RaiseIfNotReadable(self):
         """Raises if the attribute container store is not readable.
@@ -665,17 +866,17 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
           OSError: when there is an error querying the attribute container store.
         """
         if self.format_version >= self._UPGRADE_COMPATIBLE_FORMAT_VERSION:
-            query = (
-                f"UPDATE metadata SET value = {self._FORMAT_VERSION:d} "
-                f'WHERE key = "format_version"'
-            )
+            query = "UPDATE metadata SET value = ? WHERE key = 'format_version'"
+            format_version_string = f"{self._FORMAT_VERSION:d}"
 
             try:
-                self._cursor.execute(query)
+                self._cursor.execute(query, (format_version_string,))
             except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
                 raise OSError(
                     "Unable to query attribute container store"
                 ) from exception
+
+            self.format_version = self._FORMAT_VERSION
 
     def _WriteExistingAttributeContainer(self, container):
         """Writes an existing attribute container to the store.
@@ -692,16 +893,22 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         self._CommitWriteCache(container.CONTAINER_TYPE)
 
         identifier = container.GetIdentifier()
-
-        schema = self._GetAttributeContainerSchema(container.CONTAINER_TYPE)
-        if not schema:
+        if (
+            not identifier
+            or not identifier.name
+            or identifier.name.lower() != container.CONTAINER_TYPE.lower()
+            or identifier.sequence_number is None
+        ):
             raise OSError(
-                f"Unsupported attribute container type: {container.CONTAINER_TYPE:s}"
+                f"Missing attribute container: {container.CONTAINER_TYPE:s} with "
+                f"identifier: {identifier!s}"
             )
 
-        column_names = []
+        _, column_types = self._GetCachedSchemaColumns(container.CONTAINER_TYPE)
+
+        column_assignments = []
         row_values = []
-        for name, data_type in sorted(schema.items()):
+        for name, data_type in column_types:
             attribute_value = getattr(container, name, None)
             try:
                 row_value = self._schema_helper.SerializeValue(
@@ -714,13 +921,15 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
                     f"{data_type:s}"
                 ) from exception
 
-            column_names.append(f"{name:s} = ?")
+            quoted_name = self._QuoteIdentifier(name)
+            column_assignments.append(f"{quoted_name:s} = ?")
             row_values.append(row_value)
 
-        column_names_string = ", ".join(column_names)
+        quoted_table_name = self._QuoteIdentifier(container.CONTAINER_TYPE)
+        column_assignments_string = ", ".join(column_assignments)
 
         query = (
-            f"UPDATE {container.CONTAINER_TYPE:s} SET {column_names_string:s} "
+            f"UPDATE {quoted_table_name:s} SET {column_assignments_string:s} "
             f"WHERE _identifier = {identifier.sequence_number:d}"
         )
 
@@ -729,12 +938,27 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
 
         try:
             self._cursor.execute(query, row_values)
+            self._connection.commit()
         except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
             raise OSError("Unable to query attribute container store") from exception
 
         finally:
             if self._storage_profiler:
                 self._storage_profiler.StopTiming("write_existing")
+
+        if self._storage_profiler:
+            self._storage_profiler.Sample(
+                "write_existing", "write", container.CONTAINER_TYPE, 0, 0
+            )
+
+        if self._cursor.rowcount == 0:
+            identifier_string = identifier.CopyToString()
+            raise OSError(
+                f"Missing attribute container: {container.CONTAINER_TYPE:s} with "
+                f"identifier: {identifier_string!s}"
+            )
+
+        self._CacheAttributeContainerByIndex(container, identifier.sequence_number - 1)
 
     def _WriteMetadata(self):
         """Writes metadata.
@@ -777,27 +1001,12 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
           OSError: when there is an error querying the attribute container store
               or if an unsupported attribute container is provided.
         """
-        next_sequence_number = self._GetAttributeContainerNextSequenceNumber(
+        column_names, column_types = self._GetCachedSchemaColumns(
             container.CONTAINER_TYPE
         )
 
-        if next_sequence_number == 1 and not self._HasTable(container.CONTAINER_TYPE):
-            self._CreateAttributeContainerTable(container.CONTAINER_TYPE)
-
-        identifier = containers_interface.AttributeContainerIdentifier(
-            name=container.CONTAINER_TYPE, sequence_number=next_sequence_number
-        )
-        container.SetIdentifier(identifier)
-
-        schema = self._GetAttributeContainerSchema(container.CONTAINER_TYPE)
-        if not schema:
-            raise OSError(
-                f"Unsupported attribute container type: {container.CONTAINER_TYPE:s}"
-            )
-
-        column_names = []
         row_values = []
-        for name, data_type in sorted(schema.items()):
+        for name, data_type in column_types:
             attribute_value = getattr(container, name, None)
             try:
                 row_value = self._schema_helper.SerializeValue(
@@ -810,12 +1019,30 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
                     f"{data_type:s}"
                 ) from exception
 
-            column_names.append(name)
             row_values.append(row_value)
+
+        self._EnsureContainerTypeLoaded(container.CONTAINER_TYPE)
+
+        current_sequence_number = self._attribute_container_sequence_numbers[
+            container.CONTAINER_TYPE.lower()
+        ]
+        if current_sequence_number == 0 and not self._HasTable(
+            container.CONTAINER_TYPE
+        ):
+            self._CreateAttributeContainerTable(container.CONTAINER_TYPE)
 
         self._CacheAttributeContainerForWrite(
             container.CONTAINER_TYPE, column_names, row_values
         )
+
+        next_sequence_number = self._GetAttributeContainerNextSequenceNumber(
+            container.CONTAINER_TYPE
+        )
+
+        identifier = containers_interface.AttributeContainerIdentifier(
+            name=container.CONTAINER_TYPE, sequence_number=next_sequence_number
+        )
+        container.SetIdentifier(identifier)
 
         self._CacheAttributeContainerByIndex(container, next_sequence_number - 1)
 
@@ -835,31 +1062,33 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
             return False
 
         result = False
+        connection = None
 
         try:
-            connection = sqlite3.connect(
-                path, detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES
-            )
+            absolute_path = os.path.abspath(path)
+            path_uri = cls._GetSQLiteURI(absolute_path, read_only=True)
+
+            if path_uri:
+                connection = sqlite3.connect(path_uri, uri=True)
+            else:
+                connection = sqlite3.connect(absolute_path)
 
             cursor = connection.cursor()
 
-            query = "SELECT * FROM metadata"
+            query = "SELECT key, value FROM metadata"
             cursor.execute(query)
 
             metadata_values = {row[0]: row[1] for row in cursor.fetchall()}
 
-            format_version = metadata_values.get("format_version")
-            if format_version:
-                try:
-                    format_version = int(format_version, 10)
-                    result = True
-                except (TypeError, ValueError):
-                    pass
-
-            connection.close()
+            cls._CheckStorageMetadata(metadata_values, check_readable_only=True)
+            result = True
 
         except (OSError, TypeError, ValueError, sqlite3.DatabaseError):
             pass
+
+        finally:
+            if connection:
+                connection.close()
 
         return result
 
@@ -872,15 +1101,22 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         if not self._is_open:
             raise OSError("Attribute container store already closed.")
 
-        if self._connection:
-            self._Flush()
+        try:
+            if self._connection:
+                self._Flush()
 
-            self._connection.close()
+        finally:
+            if self._connection:
+                self._connection.close()
+                self._connection = None
+                self._cursor = None
 
-            self._connection = None
-            self._cursor = None
-
-        self._is_open = False
+            self._cached_schemas.clear()
+            self._loaded_container_types.clear()
+            self._write_cache = {}
+            self._attribute_container_cache.clear()
+            self._attribute_container_sequence_numbers.clear()
+            self._is_open = False
 
     def GetAttributeContainerByIdentifier(self, container_type, identifier):
         """Retrieves a specific type of container with a specific identifier.
@@ -896,6 +1132,16 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
           OSError: when the store is closed or if an unsupported attribute
               container is provided.
         """
+        self._RaiseIfNotReadable()
+
+        if (
+            not identifier
+            or not identifier.name
+            or identifier.name.lower() != container_type.lower()
+            or identifier.sequence_number is None
+        ):
+            return None
+
         return self.GetAttributeContainerByIndex(
             container_type, identifier.sequence_number - 1
         )
@@ -914,26 +1160,27 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
           OSError: when there is an error querying the attribute container store
               or if an unsupported attribute container is provided.
         """
+        self._RaiseIfNotReadable()
+
         container = self._GetCachedAttributeContainer(container_type, index)
         if container:
             return container
 
         self._CommitWriteCache(container_type)
+        self._EnsureContainerTypeLoaded(container_type)
 
-        if not self._attribute_container_sequence_numbers[container_type]:
+        if not self._attribute_container_sequence_numbers[container_type.lower()]:
             return None
 
-        schema = self._GetAttributeContainerSchema(container_type)
-        if not schema:
-            raise OSError(f"Unsupported attribute container type: {container_type:s}")
+        column_names, column_types = self._GetCachedSchemaColumns(container_type)
 
-        column_names = sorted(schema.keys())
-
-        column_names_string = ", ".join(column_names)
+        quoted_table_name = self._QuoteIdentifier(container_type)
+        quoted_column_names = [self._QuoteIdentifier(name) for name in column_names]
+        column_names_string = ", ".join(quoted_column_names)
         row_number = index + 1
 
         query = (
-            f"SELECT {column_names_string:s} FROM {container_type:s} WHERE "
+            f"SELECT {column_names_string:s} FROM {quoted_table_name:s} WHERE "
             f"rowid = {row_number:d}"
         )
 
@@ -952,11 +1199,16 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
             if self._storage_profiler:
                 self._storage_profiler.StopTiming("get_container_by_index")
 
+        if self._storage_profiler:
+            self._storage_profiler.Sample(
+                "get_container_by_index", "read", container_type, 0, 0
+            )
+
         if not row:
             return None
 
         container = self._CreateAttributeContainerFromRow(
-            container_type, column_names, row, 0
+            container_type, column_names, row, 0, column_types=column_types
         )
 
         identifier = containers_interface.AttributeContainerIdentifier(
@@ -981,24 +1233,29 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         Raises:
           OSError: when there is an error querying the attribute container store
               or if an unsupported attribute container is provided.
+          TypeError: if the filter expression is not supported.
         """
-        schema = self._GetAttributeContainerSchema(container_type)
-        if not schema:
-            raise OSError(f"Unsupported attribute container type: {container_type:s}")
+        self._RaiseIfNotReadable()
 
-        column_names = sorted(schema.keys())
+        column_names, _ = self._GetCachedSchemaColumns(container_type)
 
         sql_filter_expression = None
+        filter_parameters = None
         if filter_expression:
             expression_ast = ast.parse(filter_expression, mode="eval")
+            if not isinstance(expression_ast.body, (ast.BoolOp, ast.Compare)):
+                raise TypeError(expression_ast.body)
+
+            filter_parameters = []
             sql_filter_expression = self._ast_to_sql_helper.ConvertNode(
-                expression_ast.body
+                expression_ast.body, parameters=filter_parameters
             )
 
         return self._GetAttributeContainersWithFilter(
             container_type,
             column_names=column_names,
             filter_expression=sql_filter_expression,
+            filter_parameters=filter_parameters,
         )
 
     def GetNumberOfAttributeContainers(self, container_type):
@@ -1010,7 +1267,8 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         Returns:
           int: the number of containers of a specified type.
         """
-        return self._attribute_container_sequence_numbers[container_type]
+        self._EnsureContainerTypeLoaded(container_type)
+        return self._attribute_container_sequence_numbers[container_type.lower()]
 
     def HasAttributeContainers(self, container_type):
         """Determines if store contains a specific type of attribute containers.
@@ -1022,7 +1280,8 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
           bool: True if the store contains the specified type of attribute
               containers.
         """
-        return self._attribute_container_sequence_numbers[container_type] > 0
+        self._EnsureContainerTypeLoaded(container_type)
+        return self._attribute_container_sequence_numbers[container_type.lower()] > 0
 
     def Open(self, path=None, read_only=True, **unused_kwargs):
         """Opens the store.
@@ -1044,70 +1303,68 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
             raise ValueError("Missing path.")
 
         path = os.path.abspath(path)
+        path_uri = self._GetSQLiteURI(path, read_only=read_only)
 
         try:
-            path_uri = pathlib.Path(path).as_uri()
-            if read_only:
-                path_uri = f"{path_uri:s}?mode=ro"
-
-        except ValueError:
-            path_uri = None
-
-        detect_types = sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES
-
-        if path_uri:
-            connection = sqlite3.connect(
-                path_uri,
-                detect_types=detect_types,
-                isolation_level="DEFERRED",
-                uri=True,
-            )
-        else:
-            connection = sqlite3.connect(
-                path, detect_types=detect_types, isolation_level="DEFERRED"
-            )
-
-        try:
-            # Use in-memory journaling mode to reduce IO.
-            connection.execute("PRAGMA journal_mode=MEMORY")
-
-            # Turn off insert transaction integrity since we want to do bulk insert.
-            connection.execute("PRAGMA synchronous=OFF")
-
-        except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+            if path_uri:
+                connection = sqlite3.connect(
+                    path_uri,
+                    isolation_level="DEFERRED",
+                    uri=True,
+                )
+            else:
+                connection = sqlite3.connect(path, isolation_level="DEFERRED")
+        except sqlite3.Error as exception:
             raise OSError(
-                "Unable to query attribute container store with"
+                f"Unable to open attribute container store with error: {exception!s}"
             ) from exception
 
-        cursor = connection.cursor()
-        if not cursor:
-            return
+        try:
+            if not read_only:
+                try:
+                    # Balance durability against bulk insert throughput.
+                    connection.execute("PRAGMA synchronous=NORMAL")
 
-        self._connection = connection
-        self._cursor = cursor
-        self._is_open = True
-        self._read_only = read_only
+                except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+                    raise OSError(
+                        "Unable to query attribute container store"
+                    ) from exception
 
-        if read_only:
-            self._ReadAndCheckStorageMetadata(check_readable_only=True)
-        else:
-            if not self._HasTable("metadata"):
-                self._WriteMetadata()
+            self._connection = connection
+            self._cursor = connection.cursor()
+            self._read_only = read_only
+
+            if read_only:
+                self._ReadAndCheckStorageMetadata(check_readable_only=True)
             else:
-                self._ReadAndCheckStorageMetadata()
+                if not self._HasTable("metadata"):
+                    self._WriteMetadata()
+                else:
+                    self._ReadAndCheckStorageMetadata()
 
-                # Update the storage metadata format version in case we are adding
-                # new format features that are not backwards compatible.
-                self._UpdateStorageMetadataFormatVersion()
+                    # Update the storage metadata format version in case we are adding
+                    # new format features that are not backwards compatible.
+                    self._UpdateStorageMetadataFormatVersion()
 
-            self._connection.commit()
+                self._connection.commit()
 
-        # Initialize next_sequence_number based on the file contents so that
-        # AttributeContainerIdentifier points to the correct attribute container.
-        for container_type in self._containers_manager.GetContainerTypes():
-            next_sequence_number = self._GetNumberOfAttributeContainerRows(
-                container_type
-            )
-            self._SetAttributeContainerNextSequenceNumber(
-                container_type, next_sequence_number
-            )
+            # Initialize next_sequence_number based on the file contents so that
+            # AttributeContainerIdentifier points to the correct attribute container.
+            for container_type in self._containers_manager.GetContainerTypes():
+                next_sequence_number = self._GetNumberOfAttributeContainerRows(
+                    container_type
+                )
+                self._SetAttributeContainerNextSequenceNumber(
+                    container_type, next_sequence_number
+                )
+                self._loaded_container_types.add(container_type.lower())
+
+            self._is_open = True
+
+        finally:
+            if not self._is_open:
+                connection.close()
+                self._connection = None
+                self._cursor = None
+                self._loaded_container_types.clear()
+                self._read_only = True

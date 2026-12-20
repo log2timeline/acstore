@@ -112,16 +112,17 @@ class AttributeContainerJSONSerializer:
                 continue
 
             data_type = schema.get(attribute_name)
-            if data_type == "AttributeContainerIdentifier":
-                identifier = containers_interface.AttributeContainerIdentifier()
-                identifier.CopyFromString(attribute_value)
-                attribute_value = identifier
-            else:
-                serializer = schema_helper.SchemaHelper.GetAttributeSerializer(
-                    data_type, "json"
-                )
-                if serializer:
-                    attribute_value = serializer.DeserializeValue(attribute_value)
+            if attribute_value is not None:
+                if data_type == "AttributeContainerIdentifier":
+                    identifier = containers_interface.AttributeContainerIdentifier()
+                    identifier.CopyFromString(attribute_value)
+                    attribute_value = identifier
+                else:
+                    serializer = schema_helper.SchemaHelper.GetAttributeSerializer(
+                        data_type, "json"
+                    )
+                    if serializer:
+                        attribute_value = serializer.DeserializeValue(attribute_value)
 
             setattr(attribute_container, attribute_name, attribute_value)
 
