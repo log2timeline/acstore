@@ -192,6 +192,46 @@ class LevelDBAttributeContainerStoreTest(test_lib.BaseTestCase):
             finally:
                 test_store.Close()
 
+    def testFailedWritePreservesSequenceNumbers(self):
+        """Tests that a failed write leaves sequence numbers unchanged."""
+        with tempfile.TemporaryDirectory() as temp_directory:
+            test_path = os.path.join(temp_directory, "acstore.leveldb")
+            test_store = leveldb_store.LevelDBAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                bad_container = test_lib.TestAttributeContainer()
+                bad_container.attribute = b"not_json"
+                original_identifier = bad_container.GetIdentifier()
+
+                with self.assertRaises(TypeError):
+                    test_store.AddAttributeContainer(bad_container)
+
+                self.assertIs(bad_container.GetIdentifier(), original_identifier)
+                self.assertEqual(
+                    test_store.GetNumberOfAttributeContainers(
+                        bad_container.CONTAINER_TYPE
+                    ),
+                    0,
+                )
+
+                good_container = test_lib.TestAttributeContainer()
+                good_container.attribute = "valid"
+                test_store.AddAttributeContainer(good_container)
+                self.assertEqual(
+                    good_container.GetIdentifier().CopyToString(), "test_container.1"
+                )
+            finally:
+                test_store.Close()
+
+            test_store.Open(path=test_path, read_only=True)
+            try:
+                containers = list(test_store.GetAttributeContainers("test_container"))
+                self.assertEqual(len(containers), 1)
+                self.assertEqual(containers[0].attribute, "valid")
+            finally:
+                test_store.Close()
+
     def testGetAttributeContainerByIdentifier(self):
         """Tests the GetAttributeContainerByIdentifier function."""
         attribute_container = test_lib.TestAttributeContainer()
@@ -343,6 +383,11 @@ class LevelDBAttributeContainerStoreTest(test_lib.BaseTestCase):
                     )
                 )
                 self.assertEqual(len(containers), 11)
+                self.assertEqual(
+                    [container.attribute for container in containers],
+                    ["8f0bf95a7959baad9666b21a7feed79d"]
+                    + [f"value_{index:d}" for index in range(10)],
+                )
 
                 mixed_container = _TestMixedCaseLevelDBContainer()
                 mixed_container.attribute = "value"
@@ -354,11 +399,13 @@ class LevelDBAttributeContainerStoreTest(test_lib.BaseTestCase):
                 self.assertTrue(
                     test_store.HasAttributeContainers("testmixedcaseleveldb")
                 )
+                mixed_containers = list(
+                    test_store.GetAttributeContainers(mixed_container.CONTAINER_TYPE)
+                )
+                self.assertEqual(len(mixed_containers), 1)
                 self.assertEqual(
-                    len(
-                        list(test_store.GetAttributeContainers("testmixedcaseleveldb"))
-                    ),
-                    1,
+                    mixed_containers[0].GetIdentifier().CopyToString(),
+                    "TestMixedCaseLevelDB.1",
                 )
 
             finally:
@@ -397,6 +444,11 @@ class LevelDBAttributeContainerStoreTest(test_lib.BaseTestCase):
             finally:
                 test_store.Close()
 
+            with self.assertRaises(OSError):
+                test_store.GetNumberOfAttributeContainers(
+                    attribute_container.CONTAINER_TYPE
+                )
+
     def testHasAttributeContainers(self):
         """Tests the HasAttributeContainers function."""
         attribute_container = test_lib.TestAttributeContainer()
@@ -424,6 +476,163 @@ class LevelDBAttributeContainerStoreTest(test_lib.BaseTestCase):
 
             finally:
                 test_store.Close()
+
+            with self.assertRaises(OSError):
+                test_store.HasAttributeContainers(attribute_container.CONTAINER_TYPE)
+
+    def testLateRegisteredContainerType(self):
+        """Tests registering a container type after opening an existing store."""
+        with tempfile.TemporaryDirectory() as temp_directory:
+            test_path = os.path.join(temp_directory, "acstore.leveldb")
+            test_store = leveldb_store.LevelDBAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+            try:
+                first_container = _TestMixedCaseLevelDBContainer()
+                first_container.attribute = "first"
+                test_store.AddAttributeContainer(first_container)
+            finally:
+                test_store.Close()
+
+            containers_manager.AttributeContainersManager.DeregisterAttributeContainer(
+                _TestMixedCaseLevelDBContainer
+            )
+            reopened_store = leveldb_store.LevelDBAttributeContainerStore()
+            reopened_store.Open(path=test_path, read_only=False)
+            containers_manager.AttributeContainersManager.RegisterAttributeContainer(
+                _TestMixedCaseLevelDBContainer
+            )
+            try:
+                self.assertEqual(
+                    reopened_store.GetNumberOfAttributeContainers(
+                        _TestMixedCaseLevelDBContainer.CONTAINER_TYPE
+                    ),
+                    1,
+                )
+                self.assertTrue(
+                    reopened_store.HasAttributeContainers(
+                        _TestMixedCaseLevelDBContainer.CONTAINER_TYPE
+                    )
+                )
+
+                second_container = _TestMixedCaseLevelDBContainer()
+                second_container.attribute = "second"
+                reopened_store.AddAttributeContainer(second_container)
+
+                stored_first = reopened_store.GetAttributeContainerByIndex(
+                    _TestMixedCaseLevelDBContainer.CONTAINER_TYPE, 0
+                )
+                stored_second = reopened_store.GetAttributeContainerByIndex(
+                    _TestMixedCaseLevelDBContainer.CONTAINER_TYPE, 1
+                )
+                self.assertEqual(stored_first.attribute, "first")
+                self.assertEqual(stored_second.attribute, "second")
+            finally:
+                reopened_store.Close()
+
+    def testLevelDBErrorWrappedAsOSError(self):
+        """Tests that LevelDBError from database operations raises OSError."""
+
+        class _FailingDatabase:
+            """Fake LevelDB database whose operations raise LevelDBError."""
+
+            # pylint: disable=c-extension-no-member
+
+            def Get(self, _key):
+                """Raises LevelDBError."""
+                raise leveldb.LevelDBError("read failed")
+
+            def Put(self, key=None, value=None):
+                """Raises LevelDBError."""
+                del key, value
+                raise leveldb.LevelDBError("write failed")
+
+            def RangeIter(self, **unused_kwargs):
+                """Raises LevelDBError."""
+                raise leveldb.LevelDBError("scan failed")
+
+        test_store = leveldb_store.LevelDBAttributeContainerStore()
+        test_store._leveldb_database = _FailingDatabase()
+        test_store._is_open = True
+        test_store._read_only = False
+
+        with self.assertRaises(OSError):
+            test_store._GetKey(b"test_container.1")
+
+        with self.assertRaises(OSError):
+            test_store._PutKey(b"test_container.1", b"{}")
+
+        with self.assertRaises(OSError):
+            test_store._GetNumberOfAttributeContainerKeys("test_container")
+
+        with self.assertRaises(OSError):
+            test_store._HasAnyKeys()
+
+    def testMetadataValidationAndUpgrade(self):
+        """Tests metadata validation and format version upgrades."""
+        with tempfile.TemporaryDirectory() as temp_directory:
+            unrelated_path = os.path.join(temp_directory, "unrelated.leveldb")
+            # pylint: disable=c-extension-no-member
+            raw_database = leveldb.LevelDB(unrelated_path)
+            raw_database.Put(b"some_key", b"some_value")
+            del raw_database
+
+            test_store = leveldb_store.LevelDBAttributeContainerStore()
+            with self.assertRaises(OSError):
+                test_store.Open(path=unrelated_path, read_only=True)
+            self.assertFalse(test_store._is_open)
+
+            with self.assertRaises(OSError):
+                test_store.Open(path=unrelated_path, read_only=False)
+            self.assertFalse(test_store._is_open)
+
+            with self.assertRaises(OSError):
+                leveldb_store.LevelDBAttributeContainerStore._CheckStorageMetadata(
+                    {"format_version": "bogus", "serialization_format": "json"}
+                )
+
+            with self.assertRaises(OSError):
+                leveldb_store.LevelDBAttributeContainerStore._CheckStorageMetadata(
+                    {"format_version": "20200101", "serialization_format": "json"},
+                    check_readable_only=False,
+                )
+
+            with self.assertRaises(OSError):
+                leveldb_store.LevelDBAttributeContainerStore._CheckStorageMetadata(
+                    {"format_version": "20200101", "serialization_format": "json"},
+                    check_readable_only=True,
+                )
+
+            with self.assertRaises(OSError):
+                leveldb_store.LevelDBAttributeContainerStore._CheckStorageMetadata(
+                    {"format_version": "29990101", "serialization_format": "json"}
+                )
+
+            with self.assertRaises(OSError):
+                leveldb_store.LevelDBAttributeContainerStore._CheckStorageMetadata(
+                    {"format_version": "20230312", "serialization_format": "xml"}
+                )
+
+            upgrade_path = os.path.join(temp_directory, "upgrade.leveldb")
+            # pylint: disable=c-extension-no-member
+            raw_database = leveldb.LevelDB(upgrade_path)
+            raw_database.Put(b"metadata.format_version", b"20220716")
+            raw_database.Put(b"metadata.serialization_format", b"json")
+            del raw_database
+
+            class _UpgradeStore(leveldb_store.LevelDBAttributeContainerStore):
+                _APPEND_COMPATIBLE_FORMAT_VERSION = 20220716
+                _READ_COMPATIBLE_FORMAT_VERSION = 20220716
+                _UPGRADE_COMPATIBLE_FORMAT_VERSION = 20220716
+
+            upgraded_store = _UpgradeStore()
+            upgraded_store.Open(path=upgrade_path, read_only=False)
+            try:
+                self.assertEqual(upgraded_store.format_version, 20230312)
+                self.assertEqual(
+                    upgraded_store._ReadMetadata()["format_version"], "20230312"
+                )
+            finally:
+                upgraded_store.Close()
 
     def testOpenClose(self):
         """Tests the Open and Close functions."""

@@ -70,6 +70,11 @@ class FakeAttributeContainerStoreTest(test_lib.BaseTestCase):
 
         test_store.Close()
 
+        with self.assertRaises(OSError):
+            test_store.GetNumberOfAttributeContainers(
+                attribute_container.CONTAINER_TYPE
+            )
+
     def testWriteNewAttributeContainer(self):
         """Tests the _WriteNewAttributeContainer function."""
         attribute_container = test_lib.TestAttributeContainer()
@@ -90,6 +95,11 @@ class FakeAttributeContainerStoreTest(test_lib.BaseTestCase):
         self.assertEqual(number_of_containers, 1)
 
         test_store.Close()
+
+        with self.assertRaises(OSError):
+            test_store.GetNumberOfAttributeContainers(
+                attribute_container.CONTAINER_TYPE
+            )
 
     def testAddAttributeContainer(self):
         """Tests the AddAttributeContainer function."""
@@ -144,6 +154,11 @@ class FakeAttributeContainerStoreTest(test_lib.BaseTestCase):
         self.assertEqual(reloaded.attribute, "first")
 
         test_store.Close()
+
+        with self.assertRaises(OSError):
+            test_store.GetNumberOfAttributeContainers(
+                attribute_container.CONTAINER_TYPE
+            )
 
         with self.assertRaises(OSError):
             test_store.AddAttributeContainer(attribute_container)
@@ -294,6 +309,11 @@ class FakeAttributeContainerStoreTest(test_lib.BaseTestCase):
 
         test_store.Close()
 
+        with self.assertRaises(OSError):
+            test_store.GetNumberOfAttributeContainers(
+                attribute_container.CONTAINER_TYPE
+            )
+
     def testHasAttributeContainers(self):
         """Tests the HasAttributeContainers function."""
         attribute_container = test_lib.TestAttributeContainer()
@@ -310,6 +330,9 @@ class FakeAttributeContainerStoreTest(test_lib.BaseTestCase):
         self.assertTrue(result)
 
         test_store.Close()
+
+        with self.assertRaises(OSError):
+            test_store.HasAttributeContainers(attribute_container.CONTAINER_TYPE)
 
     def testOpenClose(self):
         """Tests the Open and Close functions."""

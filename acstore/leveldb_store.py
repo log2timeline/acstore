@@ -1,6 +1,5 @@
 """LevelDB-based attribute container store."""
 
-import ast
 import json
 import os
 
@@ -19,7 +18,8 @@ class LevelDBAttributeContainerStore(interface.AttributeContainerStoreWithReadCa
       serialization_format (str): serialization format.
     """
 
-    _FORMAT_VERSION = 20230312
+    _METADATA_FORMAT_VERSION_KEY = b"metadata.format_version"
+    _METADATA_SERIALIZATION_FORMAT_KEY = b"metadata.serialization_format"
 
     def __init__(self):
         """Initializes a LevelDB attribute container store."""
@@ -27,10 +27,31 @@ class LevelDBAttributeContainerStore(interface.AttributeContainerStoreWithReadCa
         self._is_open = False
         self._json_serializer = json_serializer.AttributeContainerJSONSerializer
         self._leveldb_database = None
+        self._loaded_container_types = set()
         self._read_only = True
 
         self.format_version = self._FORMAT_VERSION
         self.serialization_format = "json"
+
+    def _EnsureContainerTypeLoaded(self, container_type):
+        """Ensures the sequence number for a container type is initialized.
+
+        Args:
+          container_type (str): attribute container type.
+        """
+        lookup_type = container_type.lower()
+        if (
+            lookup_type not in self._loaded_container_types
+            and lookup_type not in self._attribute_container_sequence_numbers
+        ):
+            if self._is_open and self._leveldb_database is not None:
+                next_sequence_number = self._GetNumberOfAttributeContainerKeys(
+                    container_type
+                )
+                self._SetAttributeContainerNextSequenceNumber(
+                    container_type, next_sequence_number
+                )
+                self._loaded_container_types.add(lookup_type)
 
     def _GetAttributeContainersWithFilter(self, container_type, filter_ast=None):
         """Retrieves a specific type of attribute containers.
@@ -41,25 +62,55 @@ class LevelDBAttributeContainerStore(interface.AttributeContainerStoreWithReadCa
 
         Yields:
           AttributeContainer: attribute container.
-        """
-        lookup_type = container_type.lower()
-        first_key = f"{lookup_type:s}.0".encode("utf8")
-        last_key = f"{lookup_type:s}.:".encode("utf8")
 
-        for key, value in self._leveldb_database.RangeIter(
-            key_from=first_key, key_to=last_key
-        ):
+        Raises:
+          OSError: if the attribute container store cannot be read from.
+        """
+        self._EnsureContainerTypeLoaded(container_type)
+
+        lookup_type = container_type.lower()
+        number_of_containers = self._attribute_container_sequence_numbers[lookup_type]
+
+        for sequence_number in range(1, number_of_containers + 1):
+            key = f"{lookup_type:s}.{sequence_number:d}".encode("utf8")
+            value = self._GetKey(key)
+            if value is None:
+                continue
+
             json_string = value.decode("utf8")
             json_dict = json.loads(json_string)
 
             container = self._json_serializer.ConvertJSONToAttributeContainer(json_dict)
             if container.MatchesExpression(filter_ast):
-                key = key.decode("utf8")
-                identifier = containers_interface.AttributeContainerIdentifier()
-                identifier.CopyFromString(key)
-
+                identifier = containers_interface.AttributeContainerIdentifier(
+                    name=container_type, sequence_number=sequence_number
+                )
                 container.SetIdentifier(identifier)
                 yield container
+
+    def _GetKey(self, key):
+        """Retrieves the raw value for a key from LevelDB.
+
+        Args:
+          key (bytes): LevelDB key.
+
+        Returns:
+          bytes: raw value or None if the key does not exist.
+
+        Raises:
+          OSError: if the LevelDB database cannot be read.
+        """
+        try:
+            return self._leveldb_database.Get(key)
+        except KeyError:
+            return None
+        except (
+            leveldb.LevelDBError
+        ) as exception:  # pylint: disable=c-extension-no-member
+            raise OSError(
+                f"Unable to read from attribute container store with error: "
+                f"{exception!s}"
+            ) from exception
 
     def _GetNumberOfAttributeContainerKeys(self, container_type):
         """Retrieves the number of attribute container keys.
@@ -69,17 +120,70 @@ class LevelDBAttributeContainerStore(interface.AttributeContainerStoreWithReadCa
 
         Returns:
           int: the number of keys of a specified attribute container type.
+
+        Raises:
+          OSError: if the LevelDB database cannot be read.
         """
         lookup_type = container_type.lower()
         first_key = f"{lookup_type:s}.0".encode("utf8")
         last_key = f"{lookup_type:s}.:".encode("utf8")
 
-        return sum(
-            1
-            for _ in self._leveldb_database.RangeIter(
-                key_from=first_key, key_to=last_key, include_value=False
+        try:
+            return sum(
+                1
+                for _ in self._leveldb_database.RangeIter(
+                    key_from=first_key, key_to=last_key, include_value=False
+                )
             )
-        )
+        except (
+            leveldb.LevelDBError
+        ) as exception:  # pylint: disable=c-extension-no-member
+            raise OSError(
+                f"Unable to read from attribute container store with error: "
+                f"{exception!s}"
+            ) from exception
+
+    def _HasAnyKeys(self):
+        """Determines if the database contains any keys.
+
+        Returns:
+          bool: True if the database contains at least one key.
+
+        Raises:
+          OSError: if the LevelDB database cannot be read.
+        """
+        try:
+            for _ in self._leveldb_database.RangeIter(include_value=False):
+                return True
+        except (
+            leveldb.LevelDBError
+        ) as exception:  # pylint: disable=c-extension-no-member
+            raise OSError(
+                f"Unable to read from attribute container store with error: "
+                f"{exception!s}"
+            ) from exception
+
+        return False
+
+    def _PutKey(self, key, value):
+        """Writes a raw key and value to LevelDB.
+
+        Args:
+          key (bytes): LevelDB key.
+          value (bytes): LevelDB value.
+
+        Raises:
+          OSError: if the LevelDB database cannot be written to.
+        """
+        try:
+            self._leveldb_database.Put(key=key, value=value)
+        except (
+            leveldb.LevelDBError
+        ) as exception:  # pylint: disable=c-extension-no-member
+            raise OSError(
+                f"Unable to write to attribute container store with error: "
+                f"{exception!s}"
+            ) from exception
 
     def _RaiseIfNotReadable(self):
         """Raises if the attribute container store is not readable.
@@ -102,6 +206,60 @@ class LevelDBAttributeContainerStore(interface.AttributeContainerStoreWithReadCa
         if self._read_only:
             raise OSError("Unable to write to read-only attribute container store.")
 
+    def _ReadAndCheckStorageMetadata(self, check_readable_only=False):
+        """Reads storage metadata and checks that the values are valid.
+
+        Args:
+          check_readable_only (Optional[bool]): whether the store should only be
+              checked to see if it can be read. If False, the store will be checked
+              to see if it can be read and written to.
+
+        Raises:
+          OSError: if the storage metadata is missing or unsupported.
+        """
+        metadata_values = self._ReadMetadata()
+
+        self._CheckStorageMetadata(
+            metadata_values, check_readable_only=check_readable_only
+        )
+
+        self.format_version = metadata_values["format_version"]
+        self.serialization_format = metadata_values["serialization_format"]
+
+    def _ReadMetadata(self):
+        """Reads metadata.
+
+        Returns:
+          dict[str, str]: metadata values.
+
+        Raises:
+          OSError: if the LevelDB database cannot be read.
+        """
+        metadata_values = {}
+        for metadata_name, metadata_key in (
+            ("format_version", self._METADATA_FORMAT_VERSION_KEY),
+            ("serialization_format", self._METADATA_SERIALIZATION_FORMAT_KEY),
+        ):
+            value = self._GetKey(metadata_key)
+            if value is not None:
+                metadata_values[metadata_name] = value.decode("utf8")
+
+        return metadata_values
+
+    def _UpdateStorageMetadataFormatVersion(self):
+        """Updates the storage metadata format version.
+
+        Raises:
+          OSError: if the LevelDB database cannot be written to.
+        """
+        if (
+            self.format_version >= self._UPGRADE_COMPATIBLE_FORMAT_VERSION
+            and self.format_version < self._FORMAT_VERSION
+        ):
+            format_version_value = f"{self._FORMAT_VERSION:d}".encode("utf8")
+            self._PutKey(self._METADATA_FORMAT_VERSION_KEY, format_version_value)
+            self.format_version = self._FORMAT_VERSION
+
     def _WriteExistingAttributeContainer(self, container):
         """Writes an existing attribute container to the store.
 
@@ -114,12 +272,7 @@ class LevelDBAttributeContainerStore(interface.AttributeContainerStoreWithReadCa
         """
         identifier = container.GetIdentifier()
         lookup_type = container.CONTAINER_TYPE.lower()
-        if (
-            not identifier
-            or not identifier.name
-            or identifier.name.lower() != lookup_type
-            or identifier.sequence_number is None
-        ):
+        if not self._IsValidContainerIdentifier(container.CONTAINER_TYPE, identifier):
             raise OSError(
                 f"Missing attribute container: {container.CONTAINER_TYPE:s} with "
                 f"identifier: {identifier!s}"
@@ -127,46 +280,65 @@ class LevelDBAttributeContainerStore(interface.AttributeContainerStoreWithReadCa
 
         key = f"{lookup_type:s}.{identifier.sequence_number:d}".encode("utf8")
 
-        try:
-            self._leveldb_database.Get(key)
-        except KeyError as exception:
+        if self._GetKey(key) is None:
             identifier_string = identifier.CopyToString()
             raise OSError(
                 f"Missing attribute container: {container.CONTAINER_TYPE:s} with "
                 f"identifier: {identifier_string!s}"
-            ) from exception
+            )
 
         json_dict = self._json_serializer.ConvertAttributeContainerToJSON(container)
         json_string = json.dumps(json_dict)
         value = json_string.encode("utf8")
 
-        self._leveldb_database.Put(key=key, value=value)
+        self._PutKey(key, value)
 
         self._CacheAttributeContainerByIndex(container, identifier.sequence_number - 1)
+
+    def _WriteMetadata(self):
+        """Writes metadata.
+
+        Raises:
+          OSError: if the LevelDB database cannot be written to.
+        """
+        self._PutKey(
+            self._METADATA_FORMAT_VERSION_KEY,
+            f"{self._FORMAT_VERSION:d}".encode("utf8"),
+        )
+        self._PutKey(
+            self._METADATA_SERIALIZATION_FORMAT_KEY,
+            self.serialization_format.encode("utf8"),
+        )
 
     def _WriteNewAttributeContainer(self, container):
         """Writes a new attribute container to the store.
 
         Args:
           container (AttributeContainer): attribute container.
+
+        Raises:
+          OSError: if the LevelDB database cannot be written to.
         """
-        next_sequence_number = self._GetAttributeContainerNextSequenceNumber(
-            container.CONTAINER_TYPE
+        json_dict = self._json_serializer.ConvertAttributeContainerToJSON(container)
+        json_string = json.dumps(json_dict)
+        value = json_string.encode("utf8")
+
+        self._EnsureContainerTypeLoaded(container.CONTAINER_TYPE)
+
+        lookup_type = container.CONTAINER_TYPE.lower()
+        next_sequence_number = (
+            self._attribute_container_sequence_numbers[lookup_type] + 1
         )
+        key = f"{lookup_type:s}.{next_sequence_number:d}".encode("utf8")
+
+        self._PutKey(key, value)
+
+        self._GetAttributeContainerNextSequenceNumber(container.CONTAINER_TYPE)
 
         identifier = containers_interface.AttributeContainerIdentifier(
             name=container.CONTAINER_TYPE, sequence_number=next_sequence_number
         )
         container.SetIdentifier(identifier)
-
-        lookup_type = container.CONTAINER_TYPE.lower()
-        key = f"{lookup_type:s}.{next_sequence_number:d}".encode("utf8")
-
-        json_dict = self._json_serializer.ConvertAttributeContainerToJSON(container)
-        json_string = json.dumps(json_dict)
-        value = json_string.encode("utf8")
-
-        self._leveldb_database.Put(key=key, value=value)
 
         self._CacheAttributeContainerByIndex(container, next_sequence_number - 1)
 
@@ -180,6 +352,7 @@ class LevelDBAttributeContainerStore(interface.AttributeContainerStoreWithReadCa
             raise OSError("Attribute container store already closed.")
 
         self._leveldb_database = None
+        self._loaded_container_types.clear()
         self._attribute_container_cache.clear()
         self._attribute_container_sequence_numbers.clear()
         self._is_open = False
@@ -200,12 +373,7 @@ class LevelDBAttributeContainerStore(interface.AttributeContainerStoreWithReadCa
         """
         self._RaiseIfNotReadable()
 
-        if (
-            not identifier
-            or not identifier.name
-            or identifier.name.lower() != container_type.lower()
-            or identifier.sequence_number is None
-        ):
+        if not self._IsValidContainerIdentifier(container_type, identifier):
             return None
 
         return self.GetAttributeContainerByIndex(
@@ -234,13 +402,17 @@ class LevelDBAttributeContainerStore(interface.AttributeContainerStoreWithReadCa
         if container:
             return container
 
+        self._EnsureContainerTypeLoaded(container_type)
+
+        if index >= self._attribute_container_sequence_numbers[container_type.lower()]:
+            return None
+
         sequence_number = index + 1
         lookup_type = container_type.lower()
         key = f"{lookup_type:s}.{sequence_number:d}".encode("utf8")
 
-        try:
-            value = self._leveldb_database.Get(key)
-        except KeyError:
+        value = self._GetKey(key)
+        if value is None:
             return None
 
         json_string = value.decode("utf8")
@@ -273,11 +445,7 @@ class LevelDBAttributeContainerStore(interface.AttributeContainerStoreWithReadCa
         """
         self._RaiseIfNotReadable()
 
-        filter_ast = None
-        if filter_expression:
-            filter_ast = ast.parse(filter_expression, mode="eval").body
-            if not isinstance(filter_ast, (ast.BoolOp, ast.Compare)):
-                raise TypeError(filter_ast)
+        filter_ast = self._ParseFilterExpression(filter_expression)
 
         return self._GetAttributeContainersWithFilter(
             container_type, filter_ast=filter_ast
@@ -291,7 +459,12 @@ class LevelDBAttributeContainerStore(interface.AttributeContainerStoreWithReadCa
 
         Returns:
           int: the number of containers of a specified type.
+
+        Raises:
+          OSError: if the attribute container store cannot be read from.
         """
+        self._RaiseIfNotReadable()
+        self._EnsureContainerTypeLoaded(container_type)
         return self._attribute_container_sequence_numbers[container_type.lower()]
 
     def HasAttributeContainers(self, container_type):
@@ -303,7 +476,12 @@ class LevelDBAttributeContainerStore(interface.AttributeContainerStoreWithReadCa
         Returns:
           bool: True if the store contains the specified type of attribute
               containers.
+
+        Raises:
+          OSError: if the attribute container store cannot be read from.
         """
+        self._RaiseIfNotReadable()
+        self._EnsureContainerTypeLoaded(container_type)
         return self._attribute_container_sequence_numbers[container_type.lower()] > 0
 
     def Open(self, path=None, read_only=True, **unused_kwargs):
@@ -329,9 +507,7 @@ class LevelDBAttributeContainerStore(interface.AttributeContainerStoreWithReadCa
 
         try:
             # pylint: disable=c-extension-no-member
-            self._leveldb_database = leveldb.LevelDB(
-                path, create_if_missing=not read_only
-            )
+            database = leveldb.LevelDB(path, create_if_missing=not read_only)
         except (
             leveldb.LevelDBError
         ) as exception:  # pylint: disable=c-extension-no-member
@@ -339,17 +515,40 @@ class LevelDBAttributeContainerStore(interface.AttributeContainerStoreWithReadCa
                 f"Unable to open attribute container store with error: {exception!s}"
             ) from exception
 
-        self._is_open = True
-        self._read_only = read_only
+        try:
+            self._leveldb_database = database
+            self._read_only = read_only
 
-        # TODO: read metadata.
+            if read_only:
+                self._ReadAndCheckStorageMetadata(check_readable_only=True)
+            else:
+                metadata_values = self._ReadMetadata()
+                if not metadata_values and not self._HasAnyKeys():
+                    self._WriteMetadata()
+                else:
+                    self._CheckStorageMetadata(
+                        metadata_values, check_readable_only=False
+                    )
+                    self.format_version = metadata_values["format_version"]
+                    self.serialization_format = metadata_values["serialization_format"]
+                    self._UpdateStorageMetadataFormatVersion()
 
-        # Initialize next_sequence_number based on the file contents so that
-        # AttributeContainerIdentifier points to the correct attribute container.
-        for container_type in self._containers_manager.GetContainerTypes():
-            next_sequence_number = self._GetNumberOfAttributeContainerKeys(
-                container_type
-            )
-            self._SetAttributeContainerNextSequenceNumber(
-                container_type, next_sequence_number
-            )
+            # Initialize next_sequence_number based on the file contents so that
+            # AttributeContainerIdentifier points to the correct attribute container.
+            for container_type in self._containers_manager.GetContainerTypes():
+                next_sequence_number = self._GetNumberOfAttributeContainerKeys(
+                    container_type
+                )
+                self._SetAttributeContainerNextSequenceNumber(
+                    container_type, next_sequence_number
+                )
+                self._loaded_container_types.add(container_type.lower())
+
+            self._is_open = True
+
+        finally:
+            if not self._is_open:
+                self._leveldb_database = None
+                self._loaded_container_types.clear()
+                self._attribute_container_sequence_numbers.clear()
+                self._read_only = True
