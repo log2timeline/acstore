@@ -50,11 +50,11 @@ class AttributeContainerIdentifier:
 class AttributeContainer:
     """The attribute container interface.
 
-    This is the base class for those object that exists primarily as a container of
+    This is the base class for those objects that exist primarily as a container of
     attributes with basic accessors and mutators.
 
     The CONTAINER_TYPE class attribute contains a string that identifies the container
-    type, for example the container type "event" identifiers an event object.
+    type, for example the container type "event" identifies an event object.
 
     Attributes are public class members of a serializable type. Protected and private
     class members are not to be serialized, with the exception of those defined in
@@ -63,9 +63,23 @@ class AttributeContainer:
 
     CONTAINER_TYPE = None
 
+    _BOOLEAN_OPERATORS = {ast.And: all, ast.Or: any}
+
+    _COMPARE_OPERATORS = {
+        ast.Eq: lambda left, right: left == right,
+        ast.NotEq: lambda left, right: left != right,
+    }
+
+    _MISSING_ATTRIBUTE = object()
+
     # Names of protected attributes, those with a leading underscore, that
     # should be serialized.
     _SERIALIZABLE_PROTECTED_ATTRIBUTES = []
+
+    _UNARY_OPERATORS = {
+        ast.UAdd: lambda value: +value,
+        ast.USub: lambda value: -value,
+    }
 
     def __init__(self):
         """Initializes an attribute container."""
@@ -73,6 +87,90 @@ class AttributeContainer:
         self._identifier = AttributeContainerIdentifier(
             name=self.CONTAINER_TYPE, sequence_number=id(self)
         )
+
+    def _EvaluateExpressionBool(self, ast_node, namespace):
+        """Evaluates an AST expression node as a boolean.
+
+        Args:
+          ast_node (ast.AST): AST node to evaluate.
+          namespace (dict[str, object]): attribute values per name.
+
+        Returns:
+          bool: boolean evaluation result.
+        """
+        value = self._EvaluateExpressionNode(ast_node, namespace)
+        if value is self._MISSING_ATTRIBUTE:
+            return False
+
+        return bool(value)
+
+    def _EvaluateExpressionNode(self, ast_node, namespace):
+        """Evaluates a restricted AST expression node against attributes.
+
+        Args:
+          ast_node (ast.AST): AST node to evaluate.
+          namespace (dict[str, object]): attribute values per name.
+
+        Returns:
+          object: evaluated value or _MISSING_ATTRIBUTE if an attribute is unset.
+
+        Raises:
+          TypeError: if the AST node type is not supported.
+        """
+        if isinstance(ast_node, ast.BoolOp):
+            operator = self._BOOLEAN_OPERATORS.get(type(ast_node.op))
+            if operator is None:
+                raise TypeError(ast_node)
+
+            for value in ast_node.values:
+                if not isinstance(value, (ast.BoolOp, ast.Compare)):
+                    raise TypeError(value)
+
+            return operator(
+                self._EvaluateExpressionBool(value, namespace)
+                for value in ast_node.values
+            )
+
+        if isinstance(ast_node, ast.Compare):
+            if len(ast_node.ops) != 1 or len(ast_node.comparators) != 1:
+                raise TypeError(ast_node)
+
+            operator = self._COMPARE_OPERATORS.get(type(ast_node.ops[0]))
+            if operator is None:
+                raise TypeError(ast_node)
+
+            left_value = self._EvaluateExpressionNode(ast_node.left, namespace)
+            right_value = self._EvaluateExpressionNode(
+                ast_node.comparators[0], namespace
+            )
+            if (
+                left_value is self._MISSING_ATTRIBUTE
+                or right_value is self._MISSING_ATTRIBUTE
+            ):
+                return False
+
+            return operator(left_value, right_value)
+
+        if isinstance(ast_node, ast.Constant):
+            return ast_node.value
+
+        if isinstance(ast_node, ast.Name):
+            return namespace.get(ast_node.id, self._MISSING_ATTRIBUTE)
+
+        if isinstance(ast_node, ast.UnaryOp):
+            operator = self._UNARY_OPERATORS.get(type(ast_node.op))
+            operand = ast_node.operand
+            if (
+                operator is None
+                or not isinstance(operand, ast.Constant)
+                or isinstance(operand.value, bool)
+                or not isinstance(operand.value, (int, float))
+            ):
+                raise TypeError(ast_node)
+
+            return operator(operand.value)
+
+        raise TypeError(ast_node)
 
     def CopyFromDict(self, attributes):
         """Copies the attribute container from a dictionary.
@@ -82,7 +180,7 @@ class AttributeContainer:
         """
         for attribute_name, attribute_value in attributes.items():
             # Not using startswith to improve performance.
-            if (
+            if attribute_name and (
                 attribute_name[0] != "_"
                 or attribute_name in self._SERIALIZABLE_PROTECTED_ATTRIBUTES
             ):
@@ -150,6 +248,9 @@ class AttributeContainer:
                 if isinstance(attribute_value, dict):
                     attribute_value = sorted(attribute_value.items())
 
+                elif isinstance(attribute_value, set):
+                    attribute_value = sorted(attribute_value)
+
                 elif isinstance(attribute_value, bytes):
                     attribute_value = repr(attribute_value)
 
@@ -166,100 +267,6 @@ class AttributeContainer:
           AttributeContainerIdentifier: a unique identifier for the container.
         """
         return self._identifier
-
-    _BOOLEAN_OPERATORS = {ast.And: all, ast.Or: any}
-
-    _COMPARE_OPERATORS = {
-        ast.Eq: lambda left, right: left == right,
-        ast.NotEq: lambda left, right: left != right,
-    }
-
-    _MISSING_ATTRIBUTE = object()
-
-    _UNARY_OPERATORS = {
-        ast.UAdd: lambda value: +value,
-        ast.USub: lambda value: -value,
-    }
-
-    def _EvaluateExpressionNode(self, ast_node, namespace):
-        """Evaluates a restricted AST expression node against attributes.
-
-        Args:
-          ast_node (ast.AST): AST node to evaluate.
-          namespace (dict[str, object]): attribute values per name.
-
-        Returns:
-          object: evaluated value or _MISSING_ATTRIBUTE if an attribute is unset.
-
-        Raises:
-          TypeError: if the AST node type is not supported.
-        """
-        if isinstance(ast_node, ast.BoolOp):
-            operator = self._BOOLEAN_OPERATORS.get(type(ast_node.op))
-            if operator is None:
-                raise TypeError(ast_node)
-
-            return operator(
-                self._EvaluateExpressionBool(value, namespace)
-                for value in ast_node.values
-            )
-
-        if isinstance(ast_node, ast.Compare):
-            if len(ast_node.ops) != 1 or len(ast_node.comparators) != 1:
-                raise TypeError(ast_node)
-
-            operator = self._COMPARE_OPERATORS.get(type(ast_node.ops[0]))
-            if operator is None:
-                raise TypeError(ast_node)
-
-            left_value = self._EvaluateExpressionNode(ast_node.left, namespace)
-            right_value = self._EvaluateExpressionNode(
-                ast_node.comparators[0], namespace
-            )
-            if (
-                left_value is self._MISSING_ATTRIBUTE
-                or right_value is self._MISSING_ATTRIBUTE
-            ):
-                return False
-
-            return operator(left_value, right_value)
-
-        if isinstance(ast_node, ast.Constant):
-            return ast_node.value
-
-        if isinstance(ast_node, ast.Name):
-            return namespace.get(ast_node.id, self._MISSING_ATTRIBUTE)
-
-        if isinstance(ast_node, ast.UnaryOp):
-            operator = self._UNARY_OPERATORS.get(type(ast_node.op))
-            operand = ast_node.operand
-            if (
-                operator is None
-                or not isinstance(operand, ast.Constant)
-                or isinstance(operand.value, bool)
-                or not isinstance(operand.value, (int, float))
-            ):
-                raise TypeError(ast_node)
-
-            return operator(operand.value)
-
-        raise TypeError(ast_node)
-
-    def _EvaluateExpressionBool(self, ast_node, namespace):
-        """Evaluates an AST expression node as a boolean.
-
-        Args:
-          ast_node (ast.AST): AST node to evaluate.
-          namespace (dict[str, object]): attribute values per name.
-
-        Returns:
-          bool: boolean evaluation result.
-        """
-        value = self._EvaluateExpressionNode(ast_node, namespace)
-        if value is self._MISSING_ATTRIBUTE:
-            return False
-
-        return bool(value)
 
     def MatchesExpression(self, expression):
         """Determines if an attribute container matches the expression.

@@ -24,6 +24,39 @@ class AttributeContainersManagerTest(shared_test_lib.BaseTestCase):
 
     _TEST_MANAGER = manager.AttributeContainersManager
 
+    def testAttributeContainerRegistration(self):
+        """Tests the Register and DeregisterAttributeContainer functions."""
+        number_of_classes = len(self._TEST_MANAGER._attribute_container_classes)
+
+        self._TEST_MANAGER.RegisterAttributeContainer(
+            shared_test_lib.TestAttributeContainer
+        )
+
+        try:
+            self.assertEqual(
+                len(self._TEST_MANAGER._attribute_container_classes),
+                number_of_classes + 1,
+            )
+
+            with self.assertRaises(KeyError):
+                self._TEST_MANAGER.RegisterAttributeContainer(
+                    shared_test_lib.TestAttributeContainer
+                )
+
+        finally:
+            self._TEST_MANAGER.DeregisterAttributeContainer(
+                shared_test_lib.TestAttributeContainer
+            )
+
+        self.assertEqual(
+            len(self._TEST_MANAGER._attribute_container_classes), number_of_classes
+        )
+
+        with self.assertRaises(KeyError):
+            self._TEST_MANAGER.DeregisterAttributeContainer(
+                shared_test_lib.TestAttributeContainer
+            )
+
     def testCreateAttributeContainer(self):
         """Tests the CreateAttributeContainer function."""
         self._TEST_MANAGER.RegisterAttributeContainer(
@@ -78,38 +111,19 @@ class AttributeContainersManagerTest(shared_test_lib.BaseTestCase):
                 shared_test_lib.TestAttributeContainer
             )
 
-    def testAttributeContainerRegistration(self):
-        """Tests the Register and DeregisterAttributeContainer functions."""
-        number_of_classes = len(self._TEST_MANAGER._attribute_container_classes)
-
-        self._TEST_MANAGER.RegisterAttributeContainer(
-            shared_test_lib.TestAttributeContainer
-        )
+    def testMixedCaseContainerType(self):
+        """Tests lookup of a container registered with a mixed-case type name."""
+        self._TEST_MANAGER.RegisterAttributeContainer(_TestMixedCaseContainer)
 
         try:
-            self.assertEqual(
-                len(self._TEST_MANAGER._attribute_container_classes),
-                number_of_classes + 1,
-            )
+            container = self._TEST_MANAGER.CreateAttributeContainer("TestMixedCase")
+            self.assertIsInstance(container, _TestMixedCaseContainer)
 
-            with self.assertRaises(KeyError):
-                self._TEST_MANAGER.RegisterAttributeContainer(
-                    shared_test_lib.TestAttributeContainer
-                )
+            schema = self._TEST_MANAGER.GetSchema("TestMixedCase")
+            self.assertEqual(schema, _TestMixedCaseContainer.SCHEMA)
 
         finally:
-            self._TEST_MANAGER.DeregisterAttributeContainer(
-                shared_test_lib.TestAttributeContainer
-            )
-
-        self.assertEqual(
-            len(self._TEST_MANAGER._attribute_container_classes), number_of_classes
-        )
-
-        with self.assertRaises(KeyError):
-            self._TEST_MANAGER.DeregisterAttributeContainer(
-                shared_test_lib.TestAttributeContainer
-            )
+            self._TEST_MANAGER.DeregisterAttributeContainer(_TestMixedCaseContainer)
 
     def testRegisterAttributeContainers(self):
         """Tests the RegisterAttributeContainers function."""
@@ -133,20 +147,6 @@ class AttributeContainersManagerTest(shared_test_lib.BaseTestCase):
         self.assertEqual(
             len(self._TEST_MANAGER._attribute_container_classes), number_of_classes
         )
-
-    def testMixedCaseContainerType(self):
-        """Tests lookup of a container registered with a mixed-case type name."""
-        self._TEST_MANAGER.RegisterAttributeContainer(_TestMixedCaseContainer)
-
-        try:
-            container = self._TEST_MANAGER.CreateAttributeContainer("TestMixedCase")
-            self.assertIsInstance(container, _TestMixedCaseContainer)
-
-            schema = self._TEST_MANAGER.GetSchema("TestMixedCase")
-            self.assertEqual(schema, _TestMixedCaseContainer.SCHEMA)
-
-        finally:
-            self._TEST_MANAGER.DeregisterAttributeContainer(_TestMixedCaseContainer)
 
 
 if __name__ == "__main__":

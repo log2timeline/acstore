@@ -44,11 +44,13 @@ class AttributeContainerTest(test_lib.BaseTestCase):
         attribute_container = interface.AttributeContainer()
         attribute_container.CopyFromDict(
             {
+                "": "ignored_empty",
                 "_ignored": "hidden",
                 "attribute_name": "MyName",
                 "attribute_value": "MyValue",
             }
         )
+        self.assertNotIn("", attribute_container.__dict__)
         self.assertFalse(hasattr(attribute_container, "_ignored"))
         self.assertEqual(attribute_container.attribute_name, "MyName")
         self.assertEqual(attribute_container.attribute_value, "MyValue")
@@ -134,7 +136,7 @@ class AttributeContainerTest(test_lib.BaseTestCase):
 
         self.assertEqual(attributes, expected_attributes)
 
-    def testGetAttributeValueHash(self):
+    def testGetAttributeValuesHash(self):
         """Tests the GetAttributeValuesHash function."""
         attribute_container = interface.AttributeContainer()
         attribute_container._protected_attribute = "protected"
@@ -190,9 +192,11 @@ class AttributeContainerTest(test_lib.BaseTestCase):
 
         attribute_container.mapping = {"b": 2, "a": 1}
         attribute_container.raw_bytes = b"\x01\x02"
+        attribute_container.tags = {"beta", "alpha"}
         values_string = attribute_container.GetAttributeValuesString()
         self.assertIn("mapping: [('a', 1), ('b', 2)]", values_string)
         self.assertIn("raw_bytes: b'\\x01\\x02'", values_string)
+        self.assertIn("tags: ['alpha', 'beta']", values_string)
 
     def testGetIdentifier(self):
         """Tests the GetIdentifier function."""

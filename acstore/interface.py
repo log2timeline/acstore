@@ -2,6 +2,7 @@
 
 import abc
 import collections
+import copy
 
 from acstore.containers import manager as containers_manager
 
@@ -248,14 +249,15 @@ class AttributeContainerStoreWithReadCache(AttributeContainerStore):
           attribute_container (AttributeContainer): attribute container.
           index (int): attribute container index.
         """
-        lookup_key = f"{attribute_container.CONTAINER_TYPE.lower():s}.{index:d}"
+        container_type = attribute_container.CONTAINER_TYPE.lower()
+        lookup_key = f"{container_type:s}.{index:d}"
         if (
             lookup_key not in self._attribute_container_cache
             and len(self._attribute_container_cache) >= self._MAXIMUM_CACHED_CONTAINERS
         ):
             self._attribute_container_cache.popitem(last=True)
 
-        self._attribute_container_cache[lookup_key] = attribute_container
+        self._attribute_container_cache[lookup_key] = copy.deepcopy(attribute_container)
         self._attribute_container_cache.move_to_end(lookup_key, last=False)
 
     def _GetCachedAttributeContainer(self, container_type, index):
@@ -268,8 +270,11 @@ class AttributeContainerStoreWithReadCache(AttributeContainerStore):
         Returns:
           AttributeContainer: attribute container or None if not available.
         """
-        lookup_key = f"{container_type.lower():s}.{index:d}"
+        lookup_type = container_type.lower()
+        lookup_key = f"{lookup_type:s}.{index:d}"
         attribute_container = self._attribute_container_cache.get(lookup_key)
         if attribute_container:
             self._attribute_container_cache.move_to_end(lookup_key, last=False)
-        return attribute_container
+            return copy.deepcopy(attribute_container)
+
+        return None

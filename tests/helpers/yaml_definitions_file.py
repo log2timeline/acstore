@@ -4,6 +4,8 @@
 import unittest
 
 from acstore import errors
+from acstore.containers import manager as containers_manager
+from acstore.helpers import json_serializer
 from acstore.helpers import yaml_definitions_file
 
 from tests import test_lib as shared_test_lib
@@ -35,6 +37,27 @@ class YAMLAttributeContainerDefinitionsFileTest(shared_test_lib.BaseTestCase):
             container_class.CONTAINER_TYPE, "windows_eventlog_message_file"
         )
         self.assertEqual(container_class.SCHEMA, {"path": "str", "windows_path": "str"})
+
+        container = container_class()
+        self.assertEqual(
+            sorted(container.GetAttributeNames()), ["path", "windows_path"]
+        )
+        container.path = "/var/log/messages"
+        container.windows_path = "C:\\Windows\\System32\\msg.dll"
+
+        serializer = json_serializer.AttributeContainerJSONSerializer
+        containers_manager.AttributeContainersManager.RegisterAttributeContainer(
+            container_class
+        )
+        try:
+            json_dict = serializer.ConvertAttributeContainerToJSON(container)
+            restored = serializer.ConvertJSONToAttributeContainer(json_dict)
+            self.assertEqual(restored.path, "/var/log/messages")
+            self.assertEqual(restored.windows_path, "C:\\Windows\\System32\\msg.dll")
+        finally:
+            containers_manager.AttributeContainersManager.DeregisterAttributeContainer(
+                container_class
+            )
 
         with self.assertRaises(errors.ParseError):
             test_definitions_file._ReadDefinition({})
@@ -90,6 +113,32 @@ class YAMLAttributeContainerDefinitionsFileTest(shared_test_lib.BaseTestCase):
                 {
                     "name": "windows_eventlog_message_file",
                     "attributes": [{"name": "path", "type": "bogus"}],
+                }
+            )
+
+        with self.assertRaises(errors.ParseError):
+            test_definitions_file._ReadDefinition(
+                {
+                    "name": "invalid name",
+                    "attributes": [{"name": "path", "type": "str"}],
+                }
+            )
+
+        with self.assertRaises(errors.ParseError):
+            test_definitions_file._ReadDefinition(
+                {"name": "windows_eventlog_message_file", "attributes": "not_a_list"}
+            )
+
+        with self.assertRaises(errors.ParseError):
+            test_definitions_file._ReadDefinition(
+                {"name": "windows_eventlog_message_file", "attributes": ["not_a_dict"]}
+            )
+
+        with self.assertRaises(errors.ParseError):
+            test_definitions_file._ReadDefinition(
+                {
+                    "name": "windows_eventlog_message_file",
+                    "attributes": [{"name": "GetIdentifier", "type": "str"}],
                 }
             )
 

@@ -44,7 +44,7 @@ class SchemaHelper:
 
     @classmethod
     def HasDataType(cls, data_type):
-        """Determines is a specific data type is supported by the schema.
+        """Determines if a specific data type is supported by the schema.
 
         Args:
           data_type (str): data type.
@@ -76,7 +76,7 @@ class SchemaHelper:
         """Registers data types.
 
         Args:
-          data_types (dict[str: dict[str, AttributeSerializer]]): attribute
+          data_types (dict[str, dict[str, AttributeSerializer]]): attribute
               serializers with method per data types.
 
         Raises:

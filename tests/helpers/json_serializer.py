@@ -3,39 +3,12 @@
 
 import unittest
 
-from acstore import interface
 from acstore.containers import interface as containers_interface
 from acstore.containers import manager
 from acstore.helpers import json_serializer
 from acstore.helpers import schema as schema_helper
 
 from tests import test_lib as shared_test_lib
-
-
-class _TestPairSerializer(interface.AttributeSerializer):
-    """JSON attribute serializer for testing purposes."""
-
-    def DeserializeValue(self, value):
-        """Deserializes a value.
-
-        Args:
-          value (dict[str, str]): serialized value.
-
-        Returns:
-          tuple[str, str]: runtime value.
-        """
-        return (value["first"], value["second"])
-
-    def SerializeValue(self, value):
-        """Serializes a value.
-
-        Args:
-          value (tuple[str, str]): runtime value.
-
-        Returns:
-          dict[str, str]: serialized value.
-        """
-        return {"first": value[0], "second": value[1]}
 
 
 class _TestIdentifierContainer(containers_interface.AttributeContainer):
@@ -77,7 +50,7 @@ class AttributeContainerJSONSerializerTest(shared_test_lib.BaseTestCase):
 
         self._TEST_MANAGER.RegisterAttributeContainer(_TestIdentifierContainer)
         schema_helper.SchemaHelper.RegisterDataType(
-            "test.JSONPair", {"json": _TestPairSerializer()}
+            "test.JSONPair", {"json": shared_test_lib.TestPairJSONAttributeSerializer()}
         )
         try:
             container = _TestIdentifierContainer()
@@ -131,17 +104,17 @@ class AttributeContainerJSONSerializerTest(shared_test_lib.BaseTestCase):
 
         self._TEST_MANAGER.RegisterAttributeContainer(_TestIdentifierContainer)
         schema_helper.SchemaHelper.RegisterDataType(
-            "test.JSONPair", {"json": _TestPairSerializer()}
+            "test.JSONPair", {"json": shared_test_lib.TestPairJSONAttributeSerializer()}
         )
         try:
-            null_ref_json = {
+            null_reference_json = {
                 "__container_type__": "test_identifier_container",
                 "__type__": "AttributeContainer",
                 "reference": None,
                 "unknown_attribute": "ignored",
             }
             container = self._TEST_SERIALIZER.ConvertJSONToAttributeContainer(
-                null_ref_json
+                null_reference_json
             )
             self.assertIsNone(container.reference)
             self.assertFalse(hasattr(container, "unknown_attribute"))

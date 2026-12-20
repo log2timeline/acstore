@@ -18,6 +18,23 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
         self._attribute_containers = {}
         self._is_open = False
 
+    def _GetAttributeContainersWithFilter(self, container_type, filter_ast=None):
+        """Retrieves a specific type of attribute containers.
+
+        Args:
+          container_type (str): attribute container type.
+          filter_ast (Optional[ast.AST]): parsed filter expression AST.
+
+        Yields:
+          AttributeContainer: attribute container.
+        """
+        lookup_type = container_type.lower()
+        for attribute_container in self._attribute_containers.get(
+            lookup_type, {}
+        ).values():
+            if attribute_container.MatchesExpression(filter_ast):
+                yield copy.deepcopy(attribute_container)
+
     def _RaiseIfNotReadable(self):
         """Raises if the store is not readable.
 
@@ -47,13 +64,26 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
               container does not exist.
         """
         identifier = container.GetIdentifier()
-        lookup_key = identifier.CopyToString()
-
-        containers = self._attribute_containers.get(container.CONTAINER_TYPE)
-        if containers is None or lookup_key not in containers:
+        lookup_type = container.CONTAINER_TYPE.lower()
+        if (
+            not identifier
+            or not identifier.name
+            or identifier.name.lower() != lookup_type
+            or identifier.sequence_number is None
+        ):
             raise OSError(
                 f"Missing attribute container: {container.CONTAINER_TYPE:s} with "
-                f"identifier: {lookup_key:s}"
+                f"identifier: {identifier!s}"
+            )
+
+        lookup_key = f"{lookup_type:s}.{identifier.sequence_number:d}"
+
+        containers = self._attribute_containers.get(lookup_type)
+        if containers is None or lookup_key not in containers:
+            identifier_string = identifier.CopyToString()
+            raise OSError(
+                f"Missing attribute container: {container.CONTAINER_TYPE:s} with "
+                f"identifier: {identifier_string!s}"
             )
 
         # Make sure the fake storage preserves the state of the attribute container.
@@ -65,19 +95,16 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
         Args:
           container (AttributeContainer): attribute container.
         """
-        containers = self._attribute_containers.get(container.CONTAINER_TYPE)
+        lookup_type = container.CONTAINER_TYPE.lower()
+        containers = self._attribute_containers.get(lookup_type)
         if containers is None:
             containers = collections.OrderedDict()
-            self._attribute_containers[container.CONTAINER_TYPE] = containers
+            self._attribute_containers[lookup_type] = containers
 
-        container_indexes = self._attribute_container_indexes.get(
-            container.CONTAINER_TYPE, None
-        )
+        container_indexes = self._attribute_container_indexes.get(lookup_type, None)
         if container_indexes is None:
             container_indexes = []
-            self._attribute_container_indexes[container.CONTAINER_TYPE] = (
-                container_indexes
-            )
+            self._attribute_container_indexes[lookup_type] = container_indexes
 
         next_sequence_number = self._GetAttributeContainerNextSequenceNumber(
             container.CONTAINER_TYPE
@@ -88,7 +115,7 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
         )
         container.SetIdentifier(identifier)
 
-        lookup_key = identifier.CopyToString()
+        lookup_key = f"{lookup_type:s}.{next_sequence_number:d}"
 
         # Make sure the fake storage preserves the state of the attribute container.
         containers[lookup_key] = copy.deepcopy(container)
@@ -120,10 +147,23 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
         """
         self._RaiseIfNotReadable()
 
-        containers = self._attribute_containers.get(container_type, {})
+        lookup_type = container_type.lower()
+        if (
+            not identifier
+            or not identifier.name
+            or identifier.name.lower() != lookup_type
+            or identifier.sequence_number is None
+        ):
+            return None
 
-        lookup_key = identifier.CopyToString()
-        return containers.get(lookup_key)
+        containers = self._attribute_containers.get(lookup_type, {})
+
+        lookup_key = f"{lookup_type:s}.{identifier.sequence_number:d}"
+        attribute_container = containers.get(lookup_key)
+        if attribute_container:
+            return copy.deepcopy(attribute_container)
+
+        return None
 
     def GetAttributeContainerByIndex(self, container_type, index):
         """Retrieves a specific attribute container.
@@ -140,31 +180,16 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
         """
         self._RaiseIfNotReadable()
 
-        containers = self._attribute_containers.get(container_type, {})
+        lookup_type = container_type.lower()
+        containers = self._attribute_containers.get(lookup_type, {})
         number_of_containers = len(containers)
         if index < 0 or index >= number_of_containers:
             return None
 
-        container_indexes = self._attribute_container_indexes.get(container_type, None)
+        container_indexes = self._attribute_container_indexes.get(lookup_type, None)
         lookup_key = container_indexes[index]
 
-        return containers[lookup_key]
-
-    def _GetAttributeContainersWithFilter(self, container_type, filter_ast=None):
-        """Retrieves a specific type of attribute containers.
-
-        Args:
-          container_type (str): attribute container type.
-          filter_ast (Optional[ast.AST]): parsed filter expression AST.
-
-        Yields:
-          AttributeContainer: attribute container.
-        """
-        for attribute_container in self._attribute_containers.get(
-            container_type, {}
-        ).values():
-            if attribute_container.MatchesExpression(filter_ast):
-                yield attribute_container
+        return copy.deepcopy(containers[lookup_key])
 
     def GetAttributeContainers(self, container_type, filter_expression=None):
         """Retrieves a specific type of attribute containers.
@@ -179,12 +204,15 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
 
         Raises:
           OSError: if the store cannot be read from.
+          TypeError: if the filter expression is not supported.
         """
         self._RaiseIfNotReadable()
 
         filter_ast = None
         if filter_expression:
             filter_ast = ast.parse(filter_expression, mode="eval").body
+            if not isinstance(filter_ast, (ast.BoolOp, ast.Compare)):
+                raise TypeError(filter_ast)
 
         return self._GetAttributeContainersWithFilter(
             container_type, filter_ast=filter_ast
@@ -199,7 +227,7 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
         Returns:
           int: the number of containers of a specified type.
         """
-        containers = self._attribute_containers.get(container_type, {})
+        containers = self._attribute_containers.get(container_type.lower(), {})
         return len(containers)
 
     def HasAttributeContainers(self, container_type):
@@ -212,7 +240,7 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
           bool: True if the store contains the specified type of attribute
               containers.
         """
-        containers = self._attribute_containers.get(container_type, {})
+        containers = self._attribute_containers.get(container_type.lower(), {})
         return bool(containers)
 
     def Open(self, **kwargs):

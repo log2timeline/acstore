@@ -2,9 +2,11 @@
 """Tests for the SQLite-based attribute container store."""
 
 import ast
+import gc
 import gzip
 import os
 import sqlite3
+import tempfile
 import unittest
 
 from acstore import interface
@@ -15,32 +17,6 @@ from acstore.containers import manager as containers_manager
 from acstore.helpers import schema as schema_helper
 
 from tests import test_lib
-
-
-class _TestJSONAttributeSerializer(interface.AttributeSerializer):
-    """JSON attribute serializer for testing purposes."""
-
-    def DeserializeValue(self, value):
-        """Deserializes a value.
-
-        Args:
-          value (dict[str, str]): serialized value.
-
-        Returns:
-          tuple[str, str]: runtime value.
-        """
-        return (value["first"], value["second"])
-
-    def SerializeValue(self, value):
-        """Serializes a value.
-
-        Args:
-          value (tuple[str, str]): runtime value.
-
-        Returns:
-          dict[str, str]: serialized value.
-        """
-        return {"first": value[0], "second": value[1]}
 
 
 class _TestListJSONAttributeSerializer(interface.AttributeSerializer):
@@ -67,6 +43,32 @@ class _TestListJSONAttributeSerializer(interface.AttributeSerializer):
           list[str]: serialized value.
         """
         return value
+
+
+class _TestSetJSONAttributeSerializer(interface.AttributeSerializer):
+    """JSON attribute serializer that returns a set for testing purposes."""
+
+    def DeserializeValue(self, value):
+        """Deserializes a value.
+
+        Args:
+          value (list[str]): serialized value.
+
+        Returns:
+          set[str]: runtime value.
+        """
+        return set(value)
+
+    def SerializeValue(self, value):
+        """Serializes a value.
+
+        Args:
+          value (list[str]): runtime value.
+
+        Returns:
+          set[str]: serialized value.
+        """
+        return set(value)
 
 
 class _TestUnregisteredContainer(containers_interface.AttributeContainer):
@@ -113,17 +115,34 @@ class _TestMixedCaseSQLiteContainer(containers_interface.AttributeContainer):
         self.attribute = attribute
 
 
+class _TestReservedKeywordContainer(containers_interface.AttributeContainer):
+    """Attribute container with a SQL reserved keyword column for testing."""
+
+    CONTAINER_TYPE = "test_reserved_keyword"
+
+    SCHEMA = {"group": "str"}
+
+    def __init__(self, group=None):
+        """Initializes a test attribute container.
+
+        Args:
+          group (Optional[str]): group value.
+        """
+        super().__init__()
+        self.group = group
+
+
 class _TestUnsupportedTypeContainer(containers_interface.AttributeContainer):
     """Attribute container with an unsupported schema type for testing."""
 
     CONTAINER_TYPE = "test_unsupported"
 
-    SCHEMA = {"bad_attr": "unsupported.Type"}
+    SCHEMA = {"bad_attribute": "unsupported.Type"}
 
     def __init__(self):
         """Initializes a test attribute container."""
         super().__init__()
-        self.bad_attr = "value"
+        self.bad_attribute = "value"
 
 
 class _TestSQLiteAttributeContainerStoreV20220716(
@@ -148,6 +167,17 @@ class _TestSQLiteAttributeContainerStoreV20221023(
     _READ_COMPATIBLE_FORMAT_VERSION = 20211121
 
 
+class _TestSQLiteAttributeContainerStoreUpgrade(
+    sqlite_store.SQLiteAttributeContainerStore
+):
+    """Test class for testing format upgrade checks."""
+
+    _FORMAT_VERSION = 20230312
+    _APPEND_COMPATIBLE_FORMAT_VERSION = 20220716
+    _UPGRADE_COMPATIBLE_FORMAT_VERSION = 20220716
+    _READ_COMPATIBLE_FORMAT_VERSION = 20211121
+
+
 class PythonAST2SQLHelperTest(test_lib.BaseTestCase):
     """Tests for the Python AST to SQL helper."""
 
@@ -157,40 +187,44 @@ class PythonAST2SQLHelperTest(test_lib.BaseTestCase):
 
         expression_ast = ast.parse("attribute == -5", mode="eval")
         sql_expression = ast_to_sql_helper.ConvertNode(expression_ast.body)
-        self.assertEqual(sql_expression, "attribute = -5")
+        self.assertEqual(sql_expression, "`attribute` = -5")
 
         expression_ast = ast.parse("attribute == -1.5", mode="eval")
         sql_expression = ast_to_sql_helper.ConvertNode(expression_ast.body)
-        self.assertEqual(sql_expression, "attribute = -1.5")
+        self.assertEqual(sql_expression, "`attribute` = -1.5")
 
         expression_ast = ast.parse("attribute == +5", mode="eval")
         sql_expression = ast_to_sql_helper.ConvertNode(expression_ast.body)
-        self.assertEqual(sql_expression, "attribute = 5")
+        self.assertEqual(sql_expression, "`attribute` = 5")
 
         expression_ast = ast.parse(
             'attribute == "value" and message_identifier == -5', mode="eval"
         )
         sql_expression = ast_to_sql_helper.ConvertNode(expression_ast.body)
         self.assertEqual(
-            sql_expression, "(attribute = 'value' AND message_identifier = -5)"
+            sql_expression, "(`attribute` = 'value' AND `message_identifier` = -5)"
         )
 
         parameters = []
         sql_expression = ast_to_sql_helper.ConvertNode(
             expression_ast.body, parameters=parameters
         )
-        self.assertEqual(sql_expression, "(attribute = ? AND message_identifier = ?)")
+        self.assertEqual(
+            sql_expression, "(`attribute` = ? AND `message_identifier` = ?)"
+        )
         self.assertEqual(parameters, ["value", -5])
 
         expression_ast = ast.parse(
             "(first == 1 or second == 2) and third == 3", mode="eval"
         )
         sql_expression = ast_to_sql_helper.ConvertNode(expression_ast.body)
-        self.assertEqual(sql_expression, "((first = 1 OR second = 2) AND third = 3)")
+        self.assertEqual(
+            sql_expression, "((`first` = 1 OR `second` = 2) AND `third` = 3)"
+        )
 
         expression_ast = ast.parse('attribute == "a\'b\\"c"', mode="eval")
         sql_expression = ast_to_sql_helper.ConvertNode(expression_ast.body)
-        self.assertEqual(sql_expression, "attribute = 'a''b\"c'")
+        self.assertEqual(sql_expression, "`attribute` = 'a''b\"c'")
 
         expression_ast = ast.parse("attribute == -other", mode="eval")
         with self.assertRaises(TypeError):
@@ -202,7 +236,7 @@ class PythonAST2SQLHelperTest(test_lib.BaseTestCase):
 
         expression_ast = ast.parse("attribute == True", mode="eval")
         sql_expression = ast_to_sql_helper.ConvertNode(expression_ast.body)
-        self.assertEqual(sql_expression, "attribute = 1")
+        self.assertEqual(sql_expression, "`attribute` = 1")
 
         expression_ast = ast.parse("attribute == None", mode="eval")
         with self.assertRaises(TypeError):
@@ -213,6 +247,10 @@ class PythonAST2SQLHelperTest(test_lib.BaseTestCase):
             ast_to_sql_helper.ConvertNode(expression_ast.body)
 
         expression_ast = ast.parse("attribute < 5", mode="eval")
+        with self.assertRaises(TypeError):
+            ast_to_sql_helper.ConvertNode(expression_ast.body)
+
+        expression_ast = ast.parse("attribute and other == 1", mode="eval")
         with self.assertRaises(TypeError):
             ast_to_sql_helper.ConvertNode(expression_ast.body)
 
@@ -235,27 +273,6 @@ class SQLiteSchemaHelperTest(test_lib.BaseTestCase):
     """Tests for the SQLite schema helper."""
 
     # pylint: disable=protected-access
-
-    def testGetStorageDataType(self):
-        """Tests the GetStorageDataType function."""
-        test_schema_helper = sqlite_store.SQLiteSchemaHelper()
-
-        data_type = test_schema_helper.GetStorageDataType("bool")
-        self.assertEqual(data_type, "INTEGER")
-
-        data_type = test_schema_helper.GetStorageDataType("int")
-        self.assertEqual(data_type, "INTEGER")
-
-        data_type = test_schema_helper.GetStorageDataType("str")
-        self.assertEqual(data_type, "TEXT")
-
-        data_type = test_schema_helper.GetStorageDataType("timestamp")
-        self.assertEqual(data_type, "BIGINT")
-
-        data_type = test_schema_helper.GetStorageDataType(
-            "AttributeContainerIdentifier"
-        )
-        self.assertEqual(data_type, "TEXT")
 
     def testDeserializeValue(self):
         """Tests the DeserializeValue function."""
@@ -282,7 +299,7 @@ class SQLiteSchemaHelperTest(test_lib.BaseTestCase):
         self.assertEqual(value.CopyToString(), "test_container.5")
 
         schema_helper.SchemaHelper.RegisterDataType(
-            "test.Pair", {"json": _TestJSONAttributeSerializer()}
+            "test.Pair", {"json": test_lib.TestPairJSONAttributeSerializer()}
         )
         try:
             value = test_schema_helper.DeserializeValue(
@@ -303,6 +320,27 @@ class SQLiteSchemaHelperTest(test_lib.BaseTestCase):
 
         with self.assertRaises(OSError):
             test_schema_helper.DeserializeValue("bogus", "value")
+
+    def testGetStorageDataType(self):
+        """Tests the GetStorageDataType function."""
+        test_schema_helper = sqlite_store.SQLiteSchemaHelper()
+
+        data_type = test_schema_helper.GetStorageDataType("bool")
+        self.assertEqual(data_type, "INTEGER")
+
+        data_type = test_schema_helper.GetStorageDataType("int")
+        self.assertEqual(data_type, "INTEGER")
+
+        data_type = test_schema_helper.GetStorageDataType("str")
+        self.assertEqual(data_type, "TEXT")
+
+        data_type = test_schema_helper.GetStorageDataType("timestamp")
+        self.assertEqual(data_type, "BIGINT")
+
+        data_type = test_schema_helper.GetStorageDataType(
+            "AttributeContainerIdentifier"
+        )
+        self.assertEqual(data_type, "TEXT")
 
     def testSerializeValue(self):
         """Tests the SerializeValue function."""
@@ -337,7 +375,7 @@ class SQLiteSchemaHelperTest(test_lib.BaseTestCase):
         self.assertEqual(value, "test_container.5")
 
         schema_helper.SchemaHelper.RegisterDataType(
-            "test.Pair", {"json": _TestJSONAttributeSerializer()}
+            "test.Pair", {"json": test_lib.TestPairJSONAttributeSerializer()}
         )
         try:
             value = test_schema_helper.SerializeValue("test.Pair", ("a", "b"))
@@ -353,6 +391,15 @@ class SQLiteSchemaHelperTest(test_lib.BaseTestCase):
             self.assertEqual(value, '["only"]')
         finally:
             schema_helper.SchemaHelper.DeregisterDataType("test.List")
+
+        schema_helper.SchemaHelper.RegisterDataType(
+            "test.Set", {"json": _TestSetJSONAttributeSerializer()}
+        )
+        try:
+            value = test_schema_helper.SerializeValue("test.Set", ["only"])
+            self.assertEqual(value, '["only"]')
+        finally:
+            schema_helper.SchemaHelper.DeregisterDataType("test.Set")
 
 
 class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
@@ -374,66 +421,39 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
 
     def testCheckStorageMetadata(self):
         """Tests the _CheckStorageMetadata function."""
-        with test_lib.TempDirectory():
-            test_store = sqlite_store.SQLiteAttributeContainerStore()
+        test_store = sqlite_store.SQLiteAttributeContainerStore()
 
-            metadata_values = {
-                "format_version": f"{test_store._FORMAT_VERSION:d}",
-                "serialization_format": "json",
-            }
+        metadata_values = {
+            "format_version": f"{test_store._FORMAT_VERSION:d}",
+            "serialization_format": "json",
+        }
+        test_store._CheckStorageMetadata(metadata_values)
+
+        metadata_values["format_version"] = "bogus"
+        with self.assertRaises(OSError):
             test_store._CheckStorageMetadata(metadata_values)
 
-            metadata_values["format_version"] = "bogus"
-            with self.assertRaises(OSError):
-                test_store._CheckStorageMetadata(metadata_values)
+        metadata_values["format_version"] = "1"
+        with self.assertRaises(OSError):
+            test_store._CheckStorageMetadata(metadata_values)
 
-            metadata_values["format_version"] = "1"
-            with self.assertRaises(OSError):
-                test_store._CheckStorageMetadata(metadata_values)
+        with self.assertRaises(OSError):
+            test_store._CheckStorageMetadata(metadata_values, check_readable_only=True)
 
-            with self.assertRaises(OSError):
-                test_store._CheckStorageMetadata(
-                    metadata_values, check_readable_only=True
-                )
+        next_format_version = test_store._FORMAT_VERSION + 1
+        metadata_values["format_version"] = f"{next_format_version:d}"
+        with self.assertRaises(OSError):
+            test_store._CheckStorageMetadata(metadata_values)
 
-            metadata_values["format_version"] = f"{test_store._FORMAT_VERSION + 1:d}"
-            with self.assertRaises(OSError):
-                test_store._CheckStorageMetadata(metadata_values)
+        with self.assertRaises(OSError):
+            test_store._CheckStorageMetadata({"serialization_format": "json"})
 
-            with self.assertRaises(OSError):
-                test_store._CheckStorageMetadata({"serialization_format": "json"})
+        metadata_values["format_version"] = f"{test_store._FORMAT_VERSION:d}"
+        metadata_values["serialization_format"] = "bogus"
+        with self.assertRaises(OSError):
+            test_store._CheckStorageMetadata(metadata_values)
 
-            metadata_values["format_version"] = f"{test_store._FORMAT_VERSION:d}"
-            metadata_values["serialization_format"] = "bogus"
-            with self.assertRaises(OSError):
-                test_store._CheckStorageMetadata(metadata_values)
-
-            metadata_values["serialization_format"] = "json"
-
-    def testCreateAttributeContainerTable(self):
-        """Tests the _CreateAttributeContainerTable function."""
-        attribute_container = test_lib.TestAttributeContainer()
-
-        with test_lib.TempDirectory() as temp_directory:
-            test_path = os.path.join(temp_directory, "acstore.sqlite")
-            test_store = sqlite_store.SQLiteAttributeContainerStore()
-            test_store.Open(path=test_path, read_only=False)
-
-            try:
-                test_store._CreateAttributeContainerTable(
-                    attribute_container.CONTAINER_TYPE
-                )
-
-                with self.assertRaises(OSError):
-                    test_store._CreateAttributeContainerTable(
-                        attribute_container.CONTAINER_TYPE
-                    )
-
-                with self.assertRaises(OSError):
-                    test_store._CreateAttributeContainerTable("bogus")
-
-            finally:
-                test_store.Close()
+        metadata_values["serialization_format"] = "json"
 
     def testCreateAttributeContainerFromRow(self):
         """Tests the _CreateAttributeContainerFromRow function."""
@@ -455,15 +475,55 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
         try:
             with self.assertRaises(OSError):
                 test_store._CreateAttributeContainerFromRow(
-                    "test_unsupported", ["bad_attr"], ("value",), 0
+                    "test_unsupported", ["bad_attribute"], ("value",), 0
                 )
         finally:
             containers_manager.AttributeContainersManager.DeregisterAttributeContainer(
                 _TestUnsupportedTypeContainer
             )
 
+    def testCreateAttributeContainerTable(self):
+        """Tests the _CreateAttributeContainerTable function."""
+        attribute_container = test_lib.TestAttributeContainer()
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "acstore.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                test_store._CreateAttributeContainerTable(
+                    attribute_container.CONTAINER_TYPE
+                )
+
+                with self.assertRaises(OSError):
+                    test_store._CreateAttributeContainerTable(
+                        attribute_container.CONTAINER_TYPE
+                    )
+
+                with self.assertRaises(OSError):
+                    test_store._CreateAttributeContainerTable("bogus")
+
+            finally:
+                test_store.Close()
+
     # TODO: add tests for _Flush
-    # TODO: add tests for _FlushWriteCache
+
+    def testFailedFlushWriteCachePreservesHeader(self):
+        """Tests that a failed _FlushWriteCache does not mutate write_cache."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "acstore.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                write_cache = [["attribute"], ["value1"]]
+                with self.assertRaises(OSError):
+                    test_store._FlushWriteCache("nonexistent_table", write_cache)
+
+                self.assertEqual(write_cache[0], ["attribute"])
+            finally:
+                test_store.Close()
 
     def testGetAttributeContainersWithFilter(self):
         """Tests the _GetAttributeContainersWithFilter function."""
@@ -472,7 +532,7 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
 
         column_names = ["attribute"]
 
-        with test_lib.TempDirectory() as temp_directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
             test_path = os.path.join(temp_directory, "acstore.sqlite")
             test_store = sqlite_store.SQLiteAttributeContainerStore()
             test_store.Open(path=test_path, read_only=False)
@@ -554,7 +614,7 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
         """Tests the _GetNumberOfAttributeContainerRows function."""
         attribute_container = test_lib.TestAttributeContainer()
 
-        with test_lib.TempDirectory() as temp_directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
             test_path = os.path.join(temp_directory, "acstore.sqlite")
             test_store = sqlite_store.SQLiteAttributeContainerStore()
             test_store.Open(path=test_path, read_only=False)
@@ -592,7 +652,7 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
 
     def testHasTable(self):
         """Tests the _HasTable function."""
-        with test_lib.TempDirectory() as temp_directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
             test_path = os.path.join(temp_directory, "acstore.sqlite")
             test_store = sqlite_store.SQLiteAttributeContainerStore()
             test_store.Open(path=test_path, read_only=False)
@@ -613,6 +673,33 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
             finally:
                 test_store.Close()
 
+    # TODO: add tests for _ReadAndCheckStorageMetadata
+
+    def testMetadataErrorsAndWritableReopen(self):
+        """Tests metadata error handling and reopening an existing store writable."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "acstore.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+            test_store.Close()
+
+            test_store.Open(path=test_path, read_only=False)
+            try:
+                with self.assertRaises(OSError):
+                    test_store._WriteMetadata()
+
+                test_store._cursor.execute("DROP TABLE metadata")
+                with self.assertRaises(OSError):
+                    test_store._ReadMetadata()
+
+                with self.assertRaises(OSError):
+                    test_store._UpdateStorageMetadataFormatVersion()
+
+                with self.assertRaises(OSError):
+                    test_store._WriteMetadataValue("key", "value")
+            finally:
+                test_store.Close()
+
     def testRaiseIfNotReadable(self):
         """Tests the _RaiseIfNotReadable function."""
         test_store = sqlite_store.SQLiteAttributeContainerStore()
@@ -627,7 +714,7 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
         with self.assertRaises(OSError):
             test_store._RaiseIfNotWritable()
 
-        with test_lib.TempDirectory() as temp_directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
             test_path = os.path.join(temp_directory, "acstore.sqlite")
             test_store.Open(path=test_path, read_only=False)
             test_store.Close()
@@ -639,15 +726,11 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
             finally:
                 test_store.Close()
 
-    # TODO: add tests for _ReadAndCheckStorageMetadata
-    # TODO: add tests for _ReadMetadata
-    # TODO: add tests for _UpdateStorageMetadataFormatVersion
-
     def testWriteExistingAttributeContainer(self):
         """Tests the _WriteExistingAttributeContainer function."""
         attribute_container = test_lib.TestAttributeContainer()
 
-        with test_lib.TempDirectory() as temp_directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
             test_path = os.path.join(temp_directory, "acstore.sqlite")
             test_store = sqlite_store.SQLiteAttributeContainerStore()
             test_store.Open(path=test_path, read_only=False)
@@ -681,10 +764,12 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
                     test_store.SetStorageProfiler(None)
                     profiler.Stop()
 
-                no_id_container = test_lib.TestAttributeContainer()
-                no_id_container.SetIdentifier(None)
+                container_without_identifier = test_lib.TestAttributeContainer()
+                container_without_identifier.SetIdentifier(None)
                 with self.assertRaises(OSError):
-                    test_store._WriteExistingAttributeContainer(no_id_container)
+                    test_store._WriteExistingAttributeContainer(
+                        container_without_identifier
+                    )
 
                 unregistered = _TestUnregisteredContainer()
                 with self.assertRaises(OSError):
@@ -709,36 +794,11 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
             finally:
                 test_store.Close()
 
-    def testMetadataErrorsAndWritableReopen(self):
-        """Tests metadata error handling and reopening an existing store writable."""
-        with test_lib.TempDirectory() as temp_directory:
-            test_path = os.path.join(temp_directory, "acstore.sqlite")
-            test_store = sqlite_store.SQLiteAttributeContainerStore()
-            test_store.Open(path=test_path, read_only=False)
-            test_store.Close()
-
-            test_store.Open(path=test_path, read_only=False)
-            try:
-                with self.assertRaises(OSError):
-                    test_store._WriteMetadata()
-
-                test_store._cursor.execute("DROP TABLE metadata")
-                with self.assertRaises(OSError):
-                    test_store._ReadMetadata()
-
-                with self.assertRaises(OSError):
-                    test_store._UpdateStorageMetadataFormatVersion()
-
-                with self.assertRaises(OSError):
-                    test_store._WriteMetadataValue("key", "value")
-            finally:
-                test_store.Close()
-
     def testWriteNewAttributeContainer(self):
         """Tests the _WriteNewAttributeContainer function."""
         attribute_container = test_lib.TestAttributeContainer()
 
-        with test_lib.TempDirectory() as temp_directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
             test_path = os.path.join(temp_directory, "acstore.sqlite")
             test_store = sqlite_store.SQLiteAttributeContainerStore()
             test_store.Open(path=test_path, read_only=False)
@@ -766,7 +826,7 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
         """Tests the AddAttributeContainer function."""
         attribute_container = test_lib.TestAttributeContainer()
 
-        with test_lib.TempDirectory() as temp_directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
             test_path = os.path.join(temp_directory, "acstore.sqlite")
             test_store = sqlite_store.SQLiteAttributeContainerStore()
             test_store.Open(path=test_path, read_only=False)
@@ -790,13 +850,273 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
             with self.assertRaises(OSError):
                 test_store.AddAttributeContainer(attribute_container)
 
-    # TODO: add tests for CheckSupportedFormat
+    def testCheckSupportedFormat(self):
+        """Tests the CheckSupportedFormat function."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            missing_path = os.path.join(temp_directory, "missing.sqlite")
+            self.assertFalse(
+                sqlite_store.SQLiteAttributeContainerStore.CheckSupportedFormat(
+                    missing_path
+                )
+            )
+
+            other_path = os.path.join(temp_directory, "other.sqlite")
+            connection = sqlite3.connect(other_path)
+            try:
+                connection.execute("CREATE TABLE other (id INTEGER)")
+                connection.commit()
+            finally:
+                connection.close()
+
+            self.assertFalse(
+                sqlite_store.SQLiteAttributeContainerStore.CheckSupportedFormat(
+                    other_path
+                )
+            )
+
+            acstore_path = os.path.join(temp_directory, "acstore.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=acstore_path, read_only=False)
+            test_store.Close()
+
+            self.assertTrue(
+                sqlite_store.SQLiteAttributeContainerStore.CheckSupportedFormat(
+                    acstore_path
+                )
+            )
+
+            bad_version_path = os.path.join(temp_directory, "bad_version.sqlite")
+            connection = sqlite3.connect(bad_version_path)
+            try:
+                connection.execute("CREATE TABLE metadata (key TEXT, value TEXT)")
+                connection.execute(
+                    "INSERT INTO metadata (key, value) VALUES (?, ?)",
+                    ("format_version", "not_an_int"),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            self.assertFalse(
+                sqlite_store.SQLiteAttributeContainerStore.CheckSupportedFormat(
+                    bad_version_path
+                )
+            )
+
+            future_version_path = os.path.join(temp_directory, "future_version.sqlite")
+            connection = sqlite3.connect(future_version_path)
+            try:
+                connection.execute("CREATE TABLE metadata (key TEXT, value TEXT)")
+                connection.execute(
+                    "INSERT INTO metadata (key, value) VALUES (?, ?)",
+                    ("format_version", "99999999"),
+                )
+                connection.execute(
+                    "INSERT INTO metadata (key, value) VALUES (?, ?)",
+                    ("serialization_format", "json"),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            self.assertFalse(
+                sqlite_store.SQLiteAttributeContainerStore.CheckSupportedFormat(
+                    future_version_path
+                )
+            )
+
+            bad_format_path = os.path.join(temp_directory, "bad_format.sqlite")
+            connection = sqlite3.connect(bad_format_path)
+            try:
+                connection.execute("CREATE TABLE metadata (key TEXT, value TEXT)")
+                connection.execute(
+                    "INSERT INTO metadata (key, value) VALUES (?, ?)",
+                    ("format_version", "20230312"),
+                )
+                connection.execute(
+                    "INSERT INTO metadata (key, value) VALUES (?, ?)",
+                    ("serialization_format", "pickle"),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            self.assertFalse(
+                sqlite_store.SQLiteAttributeContainerStore.CheckSupportedFormat(
+                    bad_format_path
+                )
+            )
+
+            one_column_path = os.path.join(temp_directory, "one_column.sqlite")
+            connection = sqlite3.connect(one_column_path)
+            try:
+                connection.execute("CREATE TABLE metadata (id INTEGER)")
+                connection.execute("INSERT INTO metadata VALUES (1)")
+                connection.commit()
+            finally:
+                connection.close()
+
+            self.assertFalse(
+                sqlite_store.SQLiteAttributeContainerStore.CheckSupportedFormat(
+                    one_column_path
+                )
+            )
+
+    def testCloseClearsCacheAndBlocksReads(self):
+        """Tests that Close clears cache and blocks subsequent reads."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            path1 = os.path.join(temp_directory, "store1.sqlite")
+            path2 = os.path.join(temp_directory, "store2.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+
+            test_store.Open(path=path1, read_only=False)
+            first_container = test_lib.TestAttributeContainer()
+            first_container.attribute = "from_store_1"
+            test_store.AddAttributeContainer(first_container)
+            test_store.Close()
+
+            with self.assertRaises(OSError):
+                test_store.GetAttributeContainerByIndex("test_container", 0)
+
+            with self.assertRaises(OSError):
+                test_store.GetAttributeContainers("test_container")
+
+            test_store.Open(path=path2, read_only=False)
+            try:
+                second_container = test_lib.TestAttributeContainer()
+                second_container.attribute = "from_store_2"
+                test_store.AddAttributeContainer(second_container)
+
+                cached = test_store.GetAttributeContainerByIndex("test_container", 0)
+                self.assertEqual(cached.attribute, "from_store_2")
+            finally:
+                test_store.Close()
+
+    def testCloseReleasesConnectionOnFlushError(self):
+        """Tests that Close closes the connection even when _Flush fails."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "close_err.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            test_store._write_cache["nonexistent_table"] = [["attribute"], ["value"]]
+            with self.assertRaises(OSError):
+                test_store.Close()
+
+            self.assertFalse(test_store._is_open)
+            self.assertIsNone(test_store._connection)
+
+    def testFailedAddDoesNotShiftSequenceNumbers(self):
+        """Tests that a failed AddAttributeContainer leaves identifiers aligned."""
+        containers_manager.AttributeContainersManager.RegisterAttributeContainer(
+            _TestUnsupportedTypeContainer
+        )
+        try:
+            with tempfile.TemporaryDirectory(
+                ignore_cleanup_errors=True
+            ) as temp_directory:
+                test_path = os.path.join(temp_directory, "acstore.sqlite")
+                test_store = sqlite_store.SQLiteAttributeContainerStore()
+                test_store.Open(path=test_path, read_only=False)
+
+                try:
+                    with self.assertRaises(OSError):
+                        test_store.AddAttributeContainer(
+                            _TestUnsupportedTypeContainer()
+                        )
+
+                    self.assertEqual(
+                        test_store.GetNumberOfAttributeContainers("test_unsupported"), 0
+                    )
+                finally:
+                    test_store.Close()
+
+        finally:
+            containers_manager.AttributeContainersManager.DeregisterAttributeContainer(
+                _TestUnsupportedTypeContainer
+            )
+
+    def testFilterExpressionSafetyAndPrecedence(self):
+        """Tests filter expressions with quotes, column-name strings, and grouping."""
+        containers_manager.AttributeContainersManager.RegisterAttributeContainer(
+            _TestMultiColumnContainer
+        )
+        try:
+            with tempfile.TemporaryDirectory(
+                ignore_cleanup_errors=True
+            ) as temp_directory:
+                test_path = os.path.join(temp_directory, "acstore.sqlite")
+                test_store = sqlite_store.SQLiteAttributeContainerStore()
+                test_store.Open(path=test_path, read_only=False)
+
+                try:
+                    first_container = test_lib.TestAttributeContainer()
+                    first_container.attribute = "plain"
+                    second_container = test_lib.TestAttributeContainer()
+                    second_container.attribute = 'say "hi"'
+                    test_store.AddAttributeContainer(first_container)
+                    test_store.AddAttributeContainer(second_container)
+
+                    # String equal to column name must not match all rows.
+                    containers = list(
+                        test_store.GetAttributeContainers(
+                            "test_container",
+                            filter_expression='attribute == "attribute"',
+                        )
+                    )
+                    self.assertEqual(len(containers), 0)
+
+                    # Strings containing double quotes must match cleanly.
+                    containers = list(
+                        test_store.GetAttributeContainers(
+                            "test_container",
+                            filter_expression="attribute == 'say \"hi\"'",
+                        )
+                    )
+                    self.assertEqual(len(containers), 1)
+                    self.assertEqual(containers[0].attribute, 'say "hi"')
+
+                    # SQL injection payload must be treated as a plain string value.
+                    containers = list(
+                        test_store.GetAttributeContainers(
+                            "test_container",
+                            filter_expression="attribute == '\" OR 1=1 --'",
+                        )
+                    )
+                    self.assertEqual(len(containers), 0)
+
+                    # (first == 1 or second == 2) and third == 3 must respect
+                    # parentheses.
+                    test_store.AddAttributeContainer(
+                        _TestMultiColumnContainer(first=1, second=0, third=99)
+                    )
+                    test_store.AddAttributeContainer(
+                        _TestMultiColumnContainer(first=1, second=0, third=3)
+                    )
+                    containers = list(
+                        test_store.GetAttributeContainers(
+                            "test_multi",
+                            filter_expression=(
+                                "(first == 1 or second == 2) and third == 3"
+                            ),
+                        )
+                    )
+                    self.assertEqual(len(containers), 1)
+                    self.assertEqual(containers[0].third, 3)
+
+                finally:
+                    test_store.Close()
+
+        finally:
+            containers_manager.AttributeContainersManager.DeregisterAttributeContainer(
+                _TestMultiColumnContainer
+            )
 
     def testGetAttributeContainerByIdentifier(self):
         """Tests the GetAttributeContainerByIdentifier function."""
         attribute_container = test_lib.TestAttributeContainer()
 
-        with test_lib.TempDirectory() as temp_directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
             test_path = os.path.join(temp_directory, "acstore.sqlite")
             test_store = sqlite_store.SQLiteAttributeContainerStore()
             test_store.Open(path=test_path, read_only=False)
@@ -821,11 +1141,47 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
             finally:
                 test_store.Close()
 
+    def testGetAttributeContainerByIdentifierValidation(self):
+        """Tests identifier name matching and None sequence_number handling."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "ident.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                container = test_lib.TestAttributeContainer()
+                container.attribute = "value"
+                test_store.AddAttributeContainer(container)
+
+                wrong_type_identifier = (
+                    containers_interface.AttributeContainerIdentifier(
+                        name="other_container", sequence_number=1
+                    )
+                )
+                self.assertIsNone(
+                    test_store.GetAttributeContainerByIdentifier(
+                        "test_container", wrong_type_identifier
+                    )
+                )
+
+                none_sequence_number_identifier = (
+                    containers_interface.AttributeContainerIdentifier(
+                        name="test_container", sequence_number=None
+                    )
+                )
+                self.assertIsNone(
+                    test_store.GetAttributeContainerByIdentifier(
+                        "test_container", none_sequence_number_identifier
+                    )
+                )
+            finally:
+                test_store.Close()
+
     def testGetAttributeContainerByIndex(self):
         """Tests the GetAttributeContainerByIndex function."""
         attribute_container = test_lib.TestAttributeContainer()
 
-        with test_lib.TempDirectory() as temp_directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
             test_path = os.path.join(temp_directory, "acstore.sqlite")
             test_store = sqlite_store.SQLiteAttributeContainerStore()
             test_store.Open(path=test_path, read_only=False)
@@ -881,7 +1237,7 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
         attribute_container = test_lib.TestAttributeContainer()
         attribute_container.attribute = "8f0bf95a7959baad9666b21a7feed79d"
 
-        with test_lib.TempDirectory() as temp_directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
             test_path = os.path.join(temp_directory, "acstore.sqlite")
             test_store = sqlite_store.SQLiteAttributeContainerStore()
             test_store.Open(path=test_path, read_only=False)
@@ -924,14 +1280,32 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
                 with self.assertRaises(OSError):
                     list(test_store.GetAttributeContainers("bogus"))
 
+                with self.assertRaises(TypeError):
+                    list(
+                        test_store.GetAttributeContainers(
+                            attribute_container.CONTAINER_TYPE,
+                            filter_expression="attribute",
+                        )
+                    )
+
+                generator = test_store.GetAttributeContainers(
+                    attribute_container.CONTAINER_TYPE
+                )
+                first = next(generator)
+                self.assertEqual(first.attribute, "8f0bf95a7959baad9666b21a7feed79d")
+
             finally:
                 test_store.Close()
+
+            # Garbage-collecting an unexhausted generator after Close must not error.
+            del generator
+            gc.collect()
 
     def testGetNumberOfAttributeContainers(self):
         """Tests the GetNumberOfAttributeContainers function."""
         attribute_container = test_lib.TestAttributeContainer()
 
-        with test_lib.TempDirectory() as temp_directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
             test_path = os.path.join(temp_directory, "acstore.sqlite")
             test_store = sqlite_store.SQLiteAttributeContainerStore()
             test_store.Open(path=test_path, read_only=False)
@@ -961,7 +1335,7 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
         """Tests the HasAttributeContainers function."""
         attribute_container = test_lib.TestAttributeContainer()
 
-        with test_lib.TempDirectory() as temp_directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
             test_path = os.path.join(temp_directory, "acstore.sqlite")
             test_store = sqlite_store.SQLiteAttributeContainerStore()
             test_store.Open(path=test_path, read_only=False)
@@ -985,382 +1359,59 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
             finally:
                 test_store.Close()
 
-    # TODO: add tests for Open and Close
+    def testLateRegisteredContainerType(self):
+        """Tests registering a container type after opening an existing store."""
+        manager = containers_manager.AttributeContainersManager
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "late.sqlite")
 
-    def testUpdateAttributeContainer(self):
-        """Tests the UpdateAttributeContainer function."""
-        attribute_container = test_lib.TestAttributeContainer()
-
-        with test_lib.TempDirectory() as temp_directory:
-            test_path = os.path.join(temp_directory, "acstore.sqlite")
-            test_store = sqlite_store.SQLiteAttributeContainerStore()
-            test_store.Open(path=test_path, read_only=False)
-
+            manager.RegisterAttributeContainer(_TestMixedCaseSQLiteContainer)
             try:
-                number_of_containers = test_store.GetNumberOfAttributeContainers(
-                    attribute_container.CONTAINER_TYPE
-                )
-                self.assertEqual(number_of_containers, 0)
-
-                test_store.AddAttributeContainer(attribute_container)
-
-                number_of_containers = test_store.GetNumberOfAttributeContainers(
-                    attribute_container.CONTAINER_TYPE
-                )
-                self.assertEqual(number_of_containers, 1)
-
-                test_store.UpdateAttributeContainer(attribute_container)
-
-                number_of_containers = test_store.GetNumberOfAttributeContainers(
-                    attribute_container.CONTAINER_TYPE
-                )
-                self.assertEqual(number_of_containers, 1)
-
-            finally:
-                test_store.Close()
-
-    def testVersionCompatibility(self):
-        """Tests the version compatibility methods."""
-        with test_lib.TempDirectory() as temp_directory:
-            v1_storage_path = os.path.join(temp_directory, "v20220716.sqlite")
-            v1_test_store = _TestSQLiteAttributeContainerStoreV20220716()
-            v1_test_store.Open(path=v1_storage_path, read_only=False)
-            v1_test_store.Close()
-
-            v2_test_store_rw = _TestSQLiteAttributeContainerStoreV20221023()
-
-            with self.assertRaises(OSError):
-                v2_test_store_rw.Open(path=v1_storage_path, read_only=False)
-
-            self.assertFalse(v2_test_store_rw._is_open)
-
-            v2_test_store_ro = _TestSQLiteAttributeContainerStoreV20221023()
-            v2_test_store_ro.Open(path=v1_storage_path, read_only=True)
-            v2_test_store_ro.Close()
-
-    def testFilterExpressionSafetyAndPrecedence(self):
-        """Tests filter expressions with quotes, column-name strings, and grouping."""
-        containers_manager.AttributeContainersManager.RegisterAttributeContainer(
-            _TestMultiColumnContainer
-        )
-        try:
-            with test_lib.TempDirectory() as temp_directory:
-                test_path = os.path.join(temp_directory, "acstore.sqlite")
-                test_store = sqlite_store.SQLiteAttributeContainerStore()
-                test_store.Open(path=test_path, read_only=False)
-
+                writer_store = sqlite_store.SQLiteAttributeContainerStore()
+                writer_store.Open(path=test_path, read_only=False)
                 try:
-                    c1 = test_lib.TestAttributeContainer()
-                    c1.attribute = "plain"
-                    c2 = test_lib.TestAttributeContainer()
-                    c2.attribute = 'say "hi"'
-                    test_store.AddAttributeContainer(c1)
-                    test_store.AddAttributeContainer(c2)
-
-                    # String equal to column name must not match all rows.
-                    containers = list(
-                        test_store.GetAttributeContainers(
-                            "test_container",
-                            filter_expression='attribute == "attribute"',
-                        )
+                    writer_store.AddAttributeContainer(
+                        _TestMixedCaseSQLiteContainer(attribute="row1")
                     )
-                    self.assertEqual(len(containers), 0)
-
-                    # Strings containing double quotes must match cleanly.
-                    containers = list(
-                        test_store.GetAttributeContainers(
-                            "test_container",
-                            filter_expression="attribute == 'say \"hi\"'",
-                        )
-                    )
-                    self.assertEqual(len(containers), 1)
-                    self.assertEqual(containers[0].attribute, 'say "hi"')
-
-                    # SQL injection payload must be treated as a plain string value.
-                    containers = list(
-                        test_store.GetAttributeContainers(
-                            "test_container",
-                            filter_expression="attribute == '\" OR 1=1 --'",
-                        )
-                    )
-                    self.assertEqual(len(containers), 0)
-
-                    # (first == 1 or second == 2) and third == 3 must respect parens.
-                    test_store.AddAttributeContainer(
-                        _TestMultiColumnContainer(1, 0, 99)
-                    )
-                    test_store.AddAttributeContainer(_TestMultiColumnContainer(1, 0, 3))
-                    containers = list(
-                        test_store.GetAttributeContainers(
-                            "test_multi",
-                            filter_expression=(
-                                "(first == 1 or second == 2) and third == 3"
-                            ),
-                        )
-                    )
-                    self.assertEqual(len(containers), 1)
-                    self.assertEqual(containers[0].third, 3)
-
-                finally:
-                    test_store.Close()
-
-        finally:
-            containers_manager.AttributeContainersManager.DeregisterAttributeContainer(
-                _TestMultiColumnContainer
-            )
-
-    def testUpdateRefreshesReadCache(self):
-        """Tests that UpdateAttributeContainer refreshes the read cache."""
-        with test_lib.TempDirectory() as temp_directory:
-            test_path = os.path.join(temp_directory, "acstore.sqlite")
-            test_store = sqlite_store.SQLiteAttributeContainerStore()
-            test_store.Open(path=test_path, read_only=False)
-
-            try:
-                container = test_lib.TestAttributeContainer()
-                container.attribute = "old"
-                test_store.AddAttributeContainer(container)
-
-                fetched = list(test_store.GetAttributeContainers("test_container"))[0]
-                fetched.attribute = "new"
-                test_store.UpdateAttributeContainer(fetched)
-
-                cached = test_store.GetAttributeContainerByIndex("test_container", 0)
-                self.assertEqual(cached.attribute, "new")
-
-            finally:
-                test_store.Close()
-
-    def testCloseClearsCacheAndBlocksReads(self):
-        """Tests that Close clears cache and blocks subsequent reads."""
-        with test_lib.TempDirectory() as temp_directory:
-            path1 = os.path.join(temp_directory, "store1.sqlite")
-            path2 = os.path.join(temp_directory, "store2.sqlite")
-            test_store = sqlite_store.SQLiteAttributeContainerStore()
-
-            test_store.Open(path=path1, read_only=False)
-            c1 = test_lib.TestAttributeContainer()
-            c1.attribute = "from_store_1"
-            test_store.AddAttributeContainer(c1)
-            test_store.Close()
-
-            with self.assertRaises(OSError):
-                test_store.GetAttributeContainerByIndex("test_container", 0)
-
-            with self.assertRaises(OSError):
-                test_store.GetAttributeContainers("test_container")
-
-            test_store.Open(path=path2, read_only=False)
-            try:
-                c2 = test_lib.TestAttributeContainer()
-                c2.attribute = "from_store_2"
-                test_store.AddAttributeContainer(c2)
-
-                cached = test_store.GetAttributeContainerByIndex("test_container", 0)
-                self.assertEqual(cached.attribute, "from_store_2")
-            finally:
-                test_store.Close()
-
-    def testFailedAddDoesNotShiftSequenceNumbers(self):
-        """Tests that a failed AddAttributeContainer leaves IDs aligned."""
-        containers_manager.AttributeContainersManager.RegisterAttributeContainer(
-            _TestUnsupportedTypeContainer
-        )
-        try:
-            with test_lib.TempDirectory() as temp_directory:
-                test_path = os.path.join(temp_directory, "acstore.sqlite")
-                test_store = sqlite_store.SQLiteAttributeContainerStore()
-                test_store.Open(path=test_path, read_only=False)
-
-                try:
-                    with self.assertRaises(OSError):
-                        test_store.AddAttributeContainer(
-                            _TestUnsupportedTypeContainer()
-                        )
-
-                    self.assertEqual(
-                        test_store.GetNumberOfAttributeContainers("test_unsupported"), 0
+                    writer_store.AddAttributeContainer(
+                        _TestMixedCaseSQLiteContainer(attribute="row2")
                     )
                 finally:
-                    test_store.Close()
-
-        finally:
-            containers_manager.AttributeContainersManager.DeregisterAttributeContainer(
-                _TestUnsupportedTypeContainer
-            )
-
-    def testFailedFlushWriteCachePreservesHeader(self):
-        """Tests that a failed _FlushWriteCache does not mutate write_cache."""
-        with test_lib.TempDirectory() as temp_directory:
-            test_path = os.path.join(temp_directory, "acstore.sqlite")
-            test_store = sqlite_store.SQLiteAttributeContainerStore()
-            test_store.Open(path=test_path, read_only=False)
-
-            try:
-                write_cache = [["attribute"], ["value1"]]
-                with self.assertRaises(OSError):
-                    test_store._FlushWriteCache("nonexistent_table", write_cache)
-
-                self.assertEqual(write_cache[0], ["attribute"])
+                    writer_store.Close()
             finally:
-                test_store.Close()
+                manager.DeregisterAttributeContainer(_TestMixedCaseSQLiteContainer)
 
-    def testReadOnlyOpenOnWALDatabase(self):
-        """Tests opening a WAL-mode SQLite store in read-only mode."""
-        with test_lib.TempDirectory() as temp_directory:
-            test_path = os.path.join(temp_directory, "wal.sqlite")
-            test_store = sqlite_store.SQLiteAttributeContainerStore()
-            test_store.Open(path=test_path, read_only=False)
+            reopened_store = sqlite_store.SQLiteAttributeContainerStore()
+            reopened_store.Open(path=test_path, read_only=False)
+            manager.RegisterAttributeContainer(_TestMixedCaseSQLiteContainer)
             try:
-                c1 = test_lib.TestAttributeContainer()
-                c1.attribute = "wal_value"
-                test_store.AddAttributeContainer(c1)
-            finally:
-                test_store.Close()
-
-            connection = sqlite3.connect(test_path)
-            try:
-                connection.execute("PRAGMA journal_mode=WAL")
-                connection.commit()
-            finally:
-                connection.close()
-
-            ro_store = sqlite_store.SQLiteAttributeContainerStore()
-            ro_store.Open(path=test_path, read_only=True)
-            try:
-                container = ro_store.GetAttributeContainerByIndex("test_container", 0)
-                self.assertEqual(container.attribute, "wal_value")
-            finally:
-                ro_store.Close()
-
-    def testCheckSupportedFormat(self):
-        """Tests the CheckSupportedFormat function."""
-        with test_lib.TempDirectory() as temp_directory:
-            missing_path = os.path.join(temp_directory, "missing.sqlite")
-            self.assertFalse(
-                sqlite_store.SQLiteAttributeContainerStore.CheckSupportedFormat(
-                    missing_path
+                self.assertEqual(
+                    reopened_store.GetNumberOfAttributeContainers(
+                        "TestMixedCaseSQLite"
+                    ),
+                    2,
                 )
-            )
-
-            other_path = os.path.join(temp_directory, "other.sqlite")
-            connection = sqlite3.connect(other_path)
-            try:
-                connection.execute("CREATE TABLE other (id INTEGER)")
-                connection.commit()
-            finally:
-                connection.close()
-
-            self.assertFalse(
-                sqlite_store.SQLiteAttributeContainerStore.CheckSupportedFormat(
-                    other_path
+                self.assertTrue(
+                    reopened_store.HasAttributeContainers("TestMixedCaseSQLite")
                 )
-            )
 
-            acstore_path = os.path.join(temp_directory, "acstore.sqlite")
-            test_store = sqlite_store.SQLiteAttributeContainerStore()
-            test_store.Open(path=acstore_path, read_only=False)
-            test_store.Close()
+                third_container = _TestMixedCaseSQLiteContainer(attribute="row3")
+                reopened_store.AddAttributeContainer(third_container)
+                self.assertEqual(third_container.GetIdentifier().sequence_number, 3)
 
-            self.assertTrue(
-                sqlite_store.SQLiteAttributeContainerStore.CheckSupportedFormat(
-                    acstore_path
-                )
-            )
+                third_container.attribute = "row3_updated"
+                reopened_store.UpdateAttributeContainer(third_container)
 
-            bad_version_path = os.path.join(temp_directory, "bad_version.sqlite")
-            connection = sqlite3.connect(bad_version_path)
-            try:
-                connection.execute("CREATE TABLE metadata (key TEXT, value TEXT)")
-                connection.execute(
-                    "INSERT INTO metadata (key, value) VALUES (?, ?)",
-                    ("format_version", "not_an_int"),
-                )
-                connection.commit()
-            finally:
-                connection.close()
-
-            self.assertFalse(
-                sqlite_store.SQLiteAttributeContainerStore.CheckSupportedFormat(
-                    bad_version_path
-                )
-            )
-
-    def testOpenAndCloseErrors(self):
-        """Tests Open and Close error handling."""
-        with test_lib.TempDirectory() as temp_directory:
-            test_path = os.path.join(temp_directory, "open_close.sqlite")
-            test_store = sqlite_store.SQLiteAttributeContainerStore()
-
-            with self.assertRaises(OSError):
-                test_store.Close()
-
-            with self.assertRaises(ValueError):
-                test_store.Open(path=None)
-
-            test_store.Open(path=test_path, read_only=False)
-            try:
-                with self.assertRaises(OSError):
-                    test_store.Open(path=test_path, read_only=False)
-            finally:
-                test_store.Close()
-
-    def testWriteCacheBatchFlushAndStorageProfiler(self):
-        """Tests batch flushing beyond _MAXIMUM_WRITE_CACHE_SIZE and profiling."""
-        with test_lib.TempDirectory() as temp_directory:
-            test_path = os.path.join(temp_directory, "batch.sqlite")
-            profiler = profilers.StorageProfiler("batch", temp_directory)
-            profiler.Start()
-
-            test_store = sqlite_store.SQLiteAttributeContainerStore()
-            test_store.SetStorageProfiler(profiler)
-            test_store.Open(path=test_path, read_only=False)
-
-            try:
-                for index in range(55):
-                    container = test_lib.TestAttributeContainer()
-                    container.attribute = f"value_{index:d}"
-                    test_store.AddAttributeContainer(container)
-
-                containers = list(test_store.GetAttributeContainers("test_container"))
-                self.assertEqual(len(containers), 55)
-                self.assertEqual(containers[0].attribute, "value_0")
-                self.assertEqual(containers[54].attribute, "value_54")
-
-            finally:
-                test_store.Close()
-                profiler.Stop()
-
-            profile_path = os.path.join(temp_directory, "storage-batch.csv.gz")
-            with gzip.open(profile_path, "rt", encoding="utf-8") as profile_file:
-                lines = profile_file.readlines()
-
-            self.assertGreater(len(lines), 1)
-
-    def testUpdateNonexistentContainerRaises(self):
-        """Tests that updating an unstored container raises OSError."""
-        with test_lib.TempDirectory() as temp_directory:
-            test_path = os.path.join(temp_directory, "acstore.sqlite")
-            test_store = sqlite_store.SQLiteAttributeContainerStore()
-            test_store.Open(path=test_path, read_only=False)
-
-            try:
-                stored = test_lib.TestAttributeContainer()
-                stored.attribute = "stored"
-                test_store.AddAttributeContainer(stored)
-
-                unstored = test_lib.TestAttributeContainer()
-                unstored.attribute = "phantom"
-                with self.assertRaises(OSError):
-                    test_store.UpdateAttributeContainer(unstored)
-
-                self.assertIsNone(
-                    test_store.GetAttributeContainerByIdentifier(
-                        "test_container", unstored.GetIdentifier()
+                rows = [
+                    container.attribute
+                    for container in reopened_store.GetAttributeContainers(
+                        "TestMixedCaseSQLite"
                     )
-                )
+                ]
+                self.assertEqual(rows, ["row1", "row2", "row3_updated"])
             finally:
-                test_store.Close()
+                reopened_store.Close()
+                manager.DeregisterAttributeContainer(_TestMixedCaseSQLiteContainer)
 
     def testMixedCaseContainerTypeReopen(self):
         """Tests writing and reopening a store with a mixed-case container type."""
@@ -1368,7 +1419,9 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
             _TestMixedCaseSQLiteContainer
         )
         try:
-            with test_lib.TempDirectory() as temp_directory:
+            with tempfile.TemporaryDirectory(
+                ignore_cleanup_errors=True
+            ) as temp_directory:
                 test_path = os.path.join(temp_directory, "mixed.sqlite")
                 test_store = sqlite_store.SQLiteAttributeContainerStore()
                 test_store.Open(path=test_path, read_only=False)
@@ -1398,51 +1451,286 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
                 _TestMixedCaseSQLiteContainer
             )
 
-    def testCloseReleasesConnectionOnFlushError(self):
-        """Tests that Close closes the connection even when _Flush fails."""
-        with test_lib.TempDirectory() as temp_directory:
-            test_path = os.path.join(temp_directory, "close_err.sqlite")
+    def testOpenAndCloseErrors(self):
+        """Tests Open and Close error handling."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "open_close.sqlite")
             test_store = sqlite_store.SQLiteAttributeContainerStore()
-            test_store.Open(path=test_path, read_only=False)
 
-            test_store._write_cache["nonexistent_table"] = [["attribute"], ["value"]]
             with self.assertRaises(OSError):
                 test_store.Close()
 
-            self.assertFalse(test_store._is_open)
-            self.assertIsNone(test_store._connection)
+            with self.assertRaises(ValueError):
+                test_store.Open(path=None)
 
-    def testGetAttributeContainerByIdentifierValidation(self):
-        """Tests identifier name matching and None sequence_number handling."""
-        with test_lib.TempDirectory() as temp_directory:
-            test_path = os.path.join(temp_directory, "ident.sqlite")
+            missing_path = os.path.join(temp_directory, "missing.sqlite")
+            with self.assertRaises(OSError):
+                test_store.Open(path=missing_path, read_only=True)
+
+            test_store.Open(path=test_path, read_only=False)
+            try:
+                with self.assertRaises(OSError):
+                    test_store.Open(path=test_path, read_only=False)
+            finally:
+                test_store.Close()
+
+    def testReadCacheIsolatesReusedContainers(self):
+        """Tests that reusing a container object does not corrupt cached reads."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "cache_isolation.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                reused_container = test_lib.TestAttributeContainer()
+                reused_container.attribute = "first"
+                test_store.AddAttributeContainer(reused_container)
+
+                reused_container.attribute = "second"
+                test_store.AddAttributeContainer(reused_container)
+
+                first = test_store.GetAttributeContainerByIndex("test_container", 0)
+                second = test_store.GetAttributeContainerByIndex("test_container", 1)
+                self.assertEqual(first.attribute, "first")
+                self.assertEqual(first.GetIdentifier().sequence_number, 1)
+                self.assertEqual(second.attribute, "second")
+                self.assertEqual(second.GetIdentifier().sequence_number, 2)
+            finally:
+                test_store.Close()
+
+    def testReadOnlyOpenOnWALDatabase(self):
+        """Tests opening a WAL-mode SQLite store in read-only mode."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "wal.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+            try:
+                attribute_container = test_lib.TestAttributeContainer()
+                attribute_container.attribute = "wal_value"
+                test_store.AddAttributeContainer(attribute_container)
+            finally:
+                test_store.Close()
+
+            connection = sqlite3.connect(test_path)
+            try:
+                connection.execute("PRAGMA journal_mode=WAL")
+                connection.commit()
+            finally:
+                connection.close()
+
+            read_only_store = sqlite_store.SQLiteAttributeContainerStore()
+            read_only_store.Open(path=test_path, read_only=True)
+            try:
+                container = read_only_store.GetAttributeContainerByIndex(
+                    "test_container", 0
+                )
+                self.assertEqual(container.attribute, "wal_value")
+            finally:
+                read_only_store.Close()
+
+    def testReservedKeywordColumnAndInvalidIdentifier(self):
+        """Tests SQL reserved keyword columns and invalid SQL identifier rejection."""
+        containers_manager.AttributeContainersManager.RegisterAttributeContainer(
+            _TestReservedKeywordContainer
+        )
+        try:
+            with tempfile.TemporaryDirectory(
+                ignore_cleanup_errors=True
+            ) as temp_directory:
+                test_path = os.path.join(temp_directory, "reserved.sqlite")
+                test_store = sqlite_store.SQLiteAttributeContainerStore()
+                test_store.Open(path=test_path, read_only=False)
+
+                try:
+                    container = _TestReservedKeywordContainer(group="admins")
+                    test_store.AddAttributeContainer(container)
+
+                    matches = list(
+                        test_store.GetAttributeContainers(
+                            "test_reserved_keyword",
+                            filter_expression='group == "admins"',
+                        )
+                    )
+                    self.assertEqual(len(matches), 1)
+                    self.assertEqual(matches[0].group, "admins")
+
+                    matches[0].group = "operators"
+                    test_store.UpdateAttributeContainer(matches[0])
+
+                    updated = test_store.GetAttributeContainerByIndex(
+                        "test_reserved_keyword", 0
+                    )
+                    self.assertEqual(updated.group, "operators")
+
+                    with self.assertRaises(OSError):
+                        test_store._QuoteIdentifier("bad; DROP TABLE metadata")
+                finally:
+                    test_store.Close()
+        finally:
+            containers_manager.AttributeContainersManager.DeregisterAttributeContainer(
+                _TestReservedKeywordContainer
+            )
+
+    def testUpdateAttributeContainer(self):
+        """Tests the UpdateAttributeContainer function."""
+        attribute_container = test_lib.TestAttributeContainer()
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "acstore.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                number_of_containers = test_store.GetNumberOfAttributeContainers(
+                    attribute_container.CONTAINER_TYPE
+                )
+                self.assertEqual(number_of_containers, 0)
+
+                test_store.AddAttributeContainer(attribute_container)
+
+                number_of_containers = test_store.GetNumberOfAttributeContainers(
+                    attribute_container.CONTAINER_TYPE
+                )
+                self.assertEqual(number_of_containers, 1)
+
+                test_store.UpdateAttributeContainer(attribute_container)
+
+                number_of_containers = test_store.GetNumberOfAttributeContainers(
+                    attribute_container.CONTAINER_TYPE
+                )
+                self.assertEqual(number_of_containers, 1)
+
+                wrong_type_container = test_lib.TestAttributeContainer()
+                wrong_type_container.SetIdentifier(
+                    containers_interface.AttributeContainerIdentifier(
+                        name="other_container", sequence_number=1
+                    )
+                )
+                with self.assertRaises(OSError):
+                    test_store.UpdateAttributeContainer(wrong_type_container)
+
+            finally:
+                test_store.Close()
+
+    def testUpdateNonexistentContainerRaises(self):
+        """Tests that updating an unstored container raises OSError."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "acstore.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                stored = test_lib.TestAttributeContainer()
+                stored.attribute = "stored"
+                test_store.AddAttributeContainer(stored)
+
+                unstored = test_lib.TestAttributeContainer()
+                unstored.attribute = "phantom"
+                with self.assertRaises(OSError):
+                    test_store.UpdateAttributeContainer(unstored)
+
+                self.assertIsNone(
+                    test_store.GetAttributeContainerByIdentifier(
+                        "test_container", unstored.GetIdentifier()
+                    )
+                )
+            finally:
+                test_store.Close()
+
+    def testUpdateRefreshesReadCache(self):
+        """Tests that UpdateAttributeContainer refreshes the read cache."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "acstore.sqlite")
             test_store = sqlite_store.SQLiteAttributeContainerStore()
             test_store.Open(path=test_path, read_only=False)
 
             try:
                 container = test_lib.TestAttributeContainer()
-                container.attribute = "value"
+                container.attribute = "old"
                 test_store.AddAttributeContainer(container)
 
-                wrong_type_id = containers_interface.AttributeContainerIdentifier(
-                    name="other_container", sequence_number=1
-                )
-                self.assertIsNone(
-                    test_store.GetAttributeContainerByIdentifier(
-                        "test_container", wrong_type_id
-                    )
-                )
+                fetched = list(test_store.GetAttributeContainers("test_container"))[0]
+                fetched.attribute = "new"
+                test_store.UpdateAttributeContainer(fetched)
 
-                none_seq_id = containers_interface.AttributeContainerIdentifier(
-                    name="test_container", sequence_number=None
-                )
-                self.assertIsNone(
-                    test_store.GetAttributeContainerByIdentifier(
-                        "test_container", none_seq_id
-                    )
-                )
+                cached = test_store.GetAttributeContainerByIndex("test_container", 0)
+                self.assertEqual(cached.attribute, "new")
+
             finally:
                 test_store.Close()
+
+    def testVersionCompatibility(self):
+        """Tests the version compatibility methods."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            v1_storage_path = os.path.join(temp_directory, "v20220716.sqlite")
+            v1_test_store = _TestSQLiteAttributeContainerStoreV20220716()
+            v1_test_store.Open(path=v1_storage_path, read_only=False)
+            v1_test_store.Close()
+
+            v2_test_store_read_write = _TestSQLiteAttributeContainerStoreV20221023()
+
+            with self.assertRaises(OSError):
+                v2_test_store_read_write.Open(path=v1_storage_path, read_only=False)
+
+            self.assertFalse(v2_test_store_read_write._is_open)
+
+            v2_test_store_read_only = _TestSQLiteAttributeContainerStoreV20221023()
+            v2_test_store_read_only.Open(path=v1_storage_path, read_only=True)
+            v2_test_store_read_only.Close()
+
+            upgraded_store = _TestSQLiteAttributeContainerStoreUpgrade()
+            upgraded_store.Open(path=v1_storage_path, read_only=False)
+            try:
+                self.assertEqual(upgraded_store.format_version, 20230312)
+                metadata_values = upgraded_store._ReadMetadata()
+                self.assertEqual(metadata_values["format_version"], "20230312")
+            finally:
+                upgraded_store.Close()
+
+    def testWriteCacheBatchFlushAndStorageProfiler(self):
+        """Tests batch flushing beyond _MAXIMUM_WRITE_CACHE_SIZE and profiling."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "batch.sqlite")
+            profiler = profilers.StorageProfiler("batch", temp_directory)
+            profiler.Start()
+
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.SetStorageProfiler(profiler)
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                for index in range(55):
+                    container = test_lib.TestAttributeContainer()
+                    container.attribute = f"value_{index:d}"
+                    test_store.AddAttributeContainer(container)
+
+                # Flushed batches must be committed and visible before Close.
+                read_only_store = sqlite_store.SQLiteAttributeContainerStore()
+                read_only_store.Open(path=test_path, read_only=True)
+                try:
+                    self.assertGreaterEqual(
+                        read_only_store.GetNumberOfAttributeContainers(
+                            "test_container"
+                        ),
+                        49,
+                    )
+                finally:
+                    read_only_store.Close()
+
+                containers = list(test_store.GetAttributeContainers("test_container"))
+                self.assertEqual(len(containers), 55)
+                self.assertEqual(containers[0].attribute, "value_0")
+                self.assertEqual(containers[54].attribute, "value_54")
+
+            finally:
+                test_store.Close()
+                profiler.Stop()
+
+            profile_path = os.path.join(temp_directory, "storage-batch.csv.gz")
+            with gzip.open(profile_path, mode="rt", encoding="utf-8") as profile_file:
+                lines = profile_file.readlines()
+
+            self.assertGreater(len(lines), 1)
 
 
 if __name__ == "__main__":

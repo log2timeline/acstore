@@ -103,11 +103,14 @@ class StorageProfiler:
 
     def Start(self):
         """Starts the profiler."""
+        if self._sample_file:
+            self.Stop()
+
         filename = f"{self._FILENAME_PREFIX:s}-{self._identifier:s}.csv.gz"
         if self._path:
             filename = os.path.join(self._path, filename)
 
-        self._sample_file = gzip.open(filename, "wb")
+        self._sample_file = gzip.open(filename, mode="wb")
         self._WritesString(self._FILE_HEADER)
 
     def StartTiming(self, profile_name):
@@ -123,8 +126,9 @@ class StorageProfiler:
 
     def Stop(self):
         """Stops the profiler."""
-        self._sample_file.close()
-        self._sample_file = None
+        if self._sample_file:
+            self._sample_file.close()
+            self._sample_file = None
 
     def StopTiming(self, profile_name):
         """Stops timing CPU time.

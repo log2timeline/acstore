@@ -4,8 +4,20 @@
 import unittest
 
 from acstore import fake_store
+from acstore.containers import interface as containers_interface
 
 from tests import test_lib
+
+
+class _TestMixedCaseFakeContainer(containers_interface.AttributeContainer):
+    """Attribute container with a mixed-case type name for fake store tests."""
+
+    CONTAINER_TYPE = "TestMixedCaseFake"
+
+    def __init__(self):
+        """Initializes a test attribute container."""
+        super().__init__()
+        self.attribute = None
 
 
 class FakeAttributeContainerStoreTest(test_lib.BaseTestCase):
@@ -125,6 +137,21 @@ class FakeAttributeContainerStoreTest(test_lib.BaseTestCase):
         )
         self.assertIsNone(container)
 
+        self.assertIsNone(
+            test_store.GetAttributeContainerByIdentifier(
+                attribute_container.CONTAINER_TYPE, None
+            )
+        )
+
+        wrong_type_identifier = containers_interface.AttributeContainerIdentifier(
+            name="other_container", sequence_number=1
+        )
+        self.assertIsNone(
+            test_store.GetAttributeContainerByIdentifier(
+                attribute_container.CONTAINER_TYPE, wrong_type_identifier
+            )
+        )
+
         test_store.Close()
 
     def testGetAttributeContainerByIndex(self):
@@ -191,6 +218,25 @@ class FakeAttributeContainerStoreTest(test_lib.BaseTestCase):
             )
         )
         self.assertEqual(len(containers), 0)
+
+        with self.assertRaises(TypeError):
+            list(
+                test_store.GetAttributeContainers(
+                    attribute_container.CONTAINER_TYPE, filter_expression="attribute"
+                )
+            )
+
+        mixed_container = _TestMixedCaseFakeContainer()
+        mixed_container.attribute = "value"
+        test_store.AddAttributeContainer(mixed_container)
+
+        self.assertEqual(
+            test_store.GetNumberOfAttributeContainers("testmixedcasefake"), 1
+        )
+        self.assertTrue(test_store.HasAttributeContainers("testmixedcasefake"))
+        self.assertEqual(
+            len(list(test_store.GetAttributeContainers("testmixedcasefake"))), 1
+        )
 
         test_store.Close()
 
@@ -290,6 +336,15 @@ class FakeAttributeContainerStoreTest(test_lib.BaseTestCase):
             attribute_container.CONTAINER_TYPE
         )
         self.assertEqual(number_of_containers, 1)
+
+        wrong_type_container = test_lib.TestAttributeContainer()
+        wrong_type_container.SetIdentifier(
+            containers_interface.AttributeContainerIdentifier(
+                name="other_container", sequence_number=1
+            )
+        )
+        with self.assertRaises(OSError):
+            test_store.UpdateAttributeContainer(wrong_type_container)
 
         test_store.Close()
 
