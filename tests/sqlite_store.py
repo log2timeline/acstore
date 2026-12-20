@@ -150,10 +150,10 @@ class _TestSQLiteAttributeContainerStoreV20220716(
 ):
     """Test class for testing format compatibility checks."""
 
-    _FORMAT_VERSION = 20220716
     _APPEND_COMPATIBLE_FORMAT_VERSION = 20211121
-    _UPGRADE_COMPATIBLE_FORMAT_VERSION = 20211121
+    _FORMAT_VERSION = 20220716
     _READ_COMPATIBLE_FORMAT_VERSION = 20211121
+    _UPGRADE_COMPATIBLE_FORMAT_VERSION = 20211121
 
 
 class _TestSQLiteAttributeContainerStoreV20221023(
@@ -161,10 +161,10 @@ class _TestSQLiteAttributeContainerStoreV20221023(
 ):
     """Test class for testing format compatibility checks."""
 
-    _FORMAT_VERSION = 20221023
     _APPEND_COMPATIBLE_FORMAT_VERSION = 20221023
-    _UPGRADE_COMPATIBLE_FORMAT_VERSION = 20221023
+    _FORMAT_VERSION = 20221023
     _READ_COMPATIBLE_FORMAT_VERSION = 20211121
+    _UPGRADE_COMPATIBLE_FORMAT_VERSION = 20221023
 
 
 class _TestSQLiteAttributeContainerStoreUpgrade(
@@ -172,10 +172,10 @@ class _TestSQLiteAttributeContainerStoreUpgrade(
 ):
     """Test class for testing format upgrade checks."""
 
-    _FORMAT_VERSION = 20230312
     _APPEND_COMPATIBLE_FORMAT_VERSION = 20220716
-    _UPGRADE_COMPATIBLE_FORMAT_VERSION = 20220716
+    _FORMAT_VERSION = 20230312
     _READ_COMPATIBLE_FORMAT_VERSION = 20211121
+    _UPGRADE_COMPATIBLE_FORMAT_VERSION = 20220716
 
 
 class PythonAST2SQLHelperTest(test_lib.BaseTestCase):
@@ -962,6 +962,33 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
                 )
             )
 
+    def testCloseAfterProfilerStopped(self):
+        """Tests closing a store after its storage profiler is already stopped."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "profiler_stop.sqlite")
+            profiler = profilers.StorageProfiler("stop_first", temp_directory)
+            profiler.Start()
+
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.SetStorageProfiler(profiler)
+            test_store.Open(path=test_path, read_only=False)
+
+            container = test_lib.TestAttributeContainer()
+            container.attribute = "flushed"
+            test_store.AddAttributeContainer(container)
+
+            profiler.Stop()
+            test_store.Close()
+
+            verify_store = sqlite_store.SQLiteAttributeContainerStore()
+            verify_store.Open(path=test_path, read_only=True)
+            try:
+                self.assertEqual(
+                    verify_store.GetNumberOfAttributeContainers("test_container"), 1
+                )
+            finally:
+                verify_store.Close()
+
     def testCloseClearsCacheAndBlocksReads(self):
         """Tests that Close clears cache and blocks subsequent reads."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
@@ -1473,6 +1500,75 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
                     test_store.Open(path=test_path, read_only=False)
             finally:
                 test_store.Close()
+
+    def testOpenCorruptDatabaseRaisesOSError(self):
+        """Tests that opening a non-SQLite file raises OSError and resets state."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            corrupt_path = os.path.join(temp_directory, "corrupt.sqlite")
+            with open(corrupt_path, mode="wb") as file_object:
+                file_object.write(b"not a sqlite database")
+
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            with self.assertRaises(OSError):
+                test_store.Open(path=corrupt_path, read_only=True)
+            self.assertFalse(test_store._is_open)
+            self.assertEqual(len(test_store._attribute_container_sequence_numbers), 0)
+
+            with self.assertRaises(OSError):
+                test_store.Open(path=corrupt_path, read_only=False)
+            self.assertFalse(test_store._is_open)
+            self.assertEqual(len(test_store._attribute_container_sequence_numbers), 0)
+
+    def testOutOfBoundsIndexDoesNotFlushWriteCache(self):
+        """Tests negative and out-of-bounds index lookups skip flushing."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "bounds.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                container = test_lib.TestAttributeContainer()
+                container.attribute = "cached"
+                test_store.AddAttributeContainer(container)
+
+                self.assertIn("test_container", test_store._write_cache)
+                self.assertIsNone(
+                    test_store.GetAttributeContainerByIndex("test_container", -1)
+                )
+                self.assertIsNone(
+                    test_store.GetAttributeContainerByIndex("test_container", 5)
+                )
+                self.assertIn("test_container", test_store._write_cache)
+            finally:
+                test_store.Close()
+
+            with self.assertRaises(OSError):
+                test_store.GetNumberOfAttributeContainers("test_container")
+
+            with self.assertRaises(OSError):
+                test_store.HasAttributeContainers("test_container")
+
+    def testOverflowErrorRaisesOSError(self):
+        """Tests that SQLite integer overflow raises OSError."""
+        containers_manager.AttributeContainersManager.RegisterAttributeContainer(
+            _TestMultiColumnContainer
+        )
+        try:
+            with tempfile.TemporaryDirectory(
+                ignore_cleanup_errors=True
+            ) as temp_directory:
+                test_path = os.path.join(temp_directory, "overflow.sqlite")
+                test_store = sqlite_store.SQLiteAttributeContainerStore()
+                test_store.Open(path=test_path, read_only=False)
+                test_store.AddAttributeContainer(
+                    _TestMultiColumnContainer(first=2**64 - 1, second=1, third=1)
+                )
+                with self.assertRaises(OSError):
+                    test_store.Close()
+        finally:
+            containers_manager.AttributeContainersManager.DeregisterAttributeContainer(
+                _TestMultiColumnContainer
+            )
 
     def testReadCacheIsolatesReusedContainers(self):
         """Tests that reusing a container object does not corrupt cached reads."""

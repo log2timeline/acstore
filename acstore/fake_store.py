@@ -1,6 +1,5 @@
 """Fake (in-memory only) attribute container store for testing."""
 
-import ast
 import collections
 import copy
 
@@ -65,12 +64,7 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
         """
         identifier = container.GetIdentifier()
         lookup_type = container.CONTAINER_TYPE.lower()
-        if (
-            not identifier
-            or not identifier.name
-            or identifier.name.lower() != lookup_type
-            or identifier.sequence_number is None
-        ):
+        if not self._IsValidContainerIdentifier(container.CONTAINER_TYPE, identifier):
             raise OSError(
                 f"Missing attribute container: {container.CONTAINER_TYPE:s} with "
                 f"identifier: {identifier!s}"
@@ -147,15 +141,10 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
         """
         self._RaiseIfNotReadable()
 
-        lookup_type = container_type.lower()
-        if (
-            not identifier
-            or not identifier.name
-            or identifier.name.lower() != lookup_type
-            or identifier.sequence_number is None
-        ):
+        if not self._IsValidContainerIdentifier(container_type, identifier):
             return None
 
+        lookup_type = container_type.lower()
         containers = self._attribute_containers.get(lookup_type, {})
 
         lookup_key = f"{lookup_type:s}.{identifier.sequence_number:d}"
@@ -208,11 +197,7 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
         """
         self._RaiseIfNotReadable()
 
-        filter_ast = None
-        if filter_expression:
-            filter_ast = ast.parse(filter_expression, mode="eval").body
-            if not isinstance(filter_ast, (ast.BoolOp, ast.Compare)):
-                raise TypeError(filter_ast)
+        filter_ast = self._ParseFilterExpression(filter_expression)
 
         return self._GetAttributeContainersWithFilter(
             container_type, filter_ast=filter_ast
@@ -226,7 +211,11 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
 
         Returns:
           int: the number of containers of a specified type.
+
+        Raises:
+          OSError: if the store cannot be read from.
         """
+        self._RaiseIfNotReadable()
         containers = self._attribute_containers.get(container_type.lower(), {})
         return len(containers)
 
@@ -239,7 +228,11 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
         Returns:
           bool: True if the store contains the specified type of attribute
               containers.
+
+        Raises:
+          OSError: if the store cannot be read from.
         """
+        self._RaiseIfNotReadable()
         containers = self._attribute_containers.get(container_type.lower(), {})
         return bool(containers)
 

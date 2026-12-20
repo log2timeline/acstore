@@ -3,16 +3,14 @@
 import os
 import sys
 
-from sphinx.ext import apidoc
-
 from docutils import nodes
 from docutils import transforms
+from sphinx.ext import apidoc
 
 # Change PYTHONPATH to include acstore module and dependencies.
 sys.path.insert(0, os.path.abspath(".."))
 
 import acstore  # pylint: disable=wrong-import-position
-
 import utils.dependencies  # pylint: disable=wrong-import-position
 
 # -- General configuration ------------------------------------------------
