@@ -256,7 +256,7 @@ class SQLiteSchemaHelper:
             serializer = schema_helper.SchemaHelper.GetAttributeSerializer(
                 data_type, "sqlite"
             )
-            storage_data_type = getattr(serializer, "STORAGE_DATA_TYPE", "TEXT")
+            storage_data_type = getattr(serializer, "STORAGE_DATA_TYPE", None) or "TEXT"
 
         return storage_data_type
 

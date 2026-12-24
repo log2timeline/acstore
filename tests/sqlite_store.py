@@ -260,6 +260,22 @@ class _TestSQLiteReferenceAttributeSerializer(sqlite_store.SQLiteAttributeSerial
         return value.sequence_number
 
 
+class _TestSQLiteTimestampReferenceAttributeSerializer(
+    _TestSQLiteReferenceAttributeSerializer
+):
+    """SQLite reference attribute serializer that uses a TIMESTAMP column."""
+
+    STORAGE_DATA_TYPE = "TIMESTAMP"
+
+
+class _TestSQLiteUntypedReferenceAttributeSerializer(
+    _TestSQLiteReferenceAttributeSerializer
+):
+    """SQLite reference attribute serializer without a storage data type."""
+
+    STORAGE_DATA_TYPE = None
+
+
 class PythonAST2SQLHelperTest(test_lib.BaseTestCase):
     """Tests for the Python AST to SQL helper."""
 
@@ -507,6 +523,15 @@ class SQLiteSchemaHelperWithAttributeSerializerTest(test_lib.BaseTestCase):
 
         data_type = test_helper.GetStorageDataType("test.Reference")
         self.assertEqual(data_type, "INTEGER")
+
+        # Test with an attribute serializer without a storage data type.
+        schema_helper.SchemaHelper.DeregisterDataType("test.Reference")
+        schema_helper.SchemaHelper.RegisterDataType(
+            "test.Reference",
+            {"sqlite": _TestSQLiteUntypedReferenceAttributeSerializer()},
+        )
+        data_type = test_helper.GetStorageDataType("test.Reference")
+        self.assertEqual(data_type, "TEXT")
 
     def testDeserializeValue(self):
         """Tests the DeserializeValue function."""
@@ -1921,14 +1946,18 @@ class SQLiteAttributeContainerStoreWithAttributeSerializerTest(test_lib.BaseTest
         finally:
             connection.close()
 
-    def _RegisterSQLiteAttributeSerializer(self):
-        """Registers the SQLite attribute serializer of the test data type."""
+    def _RegisterSQLiteAttributeSerializer(self, serializer):
+        """Registers a SQLite attribute serializer of the test data type.
+
+        Args:
+          serializer (SQLiteAttributeSerializer): SQLite attribute serializer.
+        """
         schema_helper.SchemaHelper.DeregisterDataType("test.Reference")
         schema_helper.SchemaHelper.RegisterDataType(
             "test.Reference",
             {
                 "json": _TestJSONReferenceAttributeSerializer(),
-                "sqlite": _TestSQLiteReferenceAttributeSerializer(),
+                "sqlite": serializer,
             },
         )
 
@@ -1948,9 +1977,49 @@ class SQLiteAttributeContainerStoreWithAttributeSerializerTest(test_lib.BaseTest
             column_values = self._GetColumnValues(test_path)
             self.assertEqual(column_values, [("text", '"test_container.1"')])
 
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path)
+
+            try:
+                container = test_store.GetAttributeContainerByIndex("test_reference", 0)
+                self.assertEqual(container.reference.CopyToString(), "test_container.1")
+
+            finally:
+                test_store.Close()
+
+    def testWriteWithTimestampStorageDataType(self):
+        """Tests writing with a storage data type known by the sqlite3 module."""
+        self._RegisterSQLiteAttributeSerializer(
+            _TestSQLiteTimestampReferenceAttributeSerializer()
+        )
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "acstore.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                test_store.AddAttributeContainer(self._CreateTestContainer(1))
+                test_store.AddAttributeContainer(self._CreateTestContainer(2))
+
+            finally:
+                test_store.Close()
+
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path)
+
+            try:
+                container = test_store.GetAttributeContainerByIndex("test_reference", 1)
+                self.assertEqual(container.reference.CopyToString(), "test_container.2")
+
+            finally:
+                test_store.Close()
+
     def testWriteWithSQLiteAttributeSerializer(self):
         """Tests writing with a SQLite attribute serializer."""
-        self._RegisterSQLiteAttributeSerializer()
+        self._RegisterSQLiteAttributeSerializer(
+            _TestSQLiteReferenceAttributeSerializer()
+        )
 
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
             test_path = os.path.join(temp_directory, "acstore.sqlite")
@@ -2005,7 +2074,9 @@ class SQLiteAttributeContainerStoreWithAttributeSerializerTest(test_lib.BaseTest
             finally:
                 test_store.Close()
 
-            self._RegisterSQLiteAttributeSerializer()
+            self._RegisterSQLiteAttributeSerializer(
+                _TestSQLiteReferenceAttributeSerializer()
+            )
 
             test_store = sqlite_store.SQLiteAttributeContainerStore()
             test_store.Open(path=test_path, read_only=False)
