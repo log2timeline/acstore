@@ -1,5 +1,7 @@
 """YAML-based attribute container definitions file."""
 
+import re
+
 import yaml
 
 from acstore import errors
@@ -13,6 +15,12 @@ class AttributeContainerWithSchema(interface.AttributeContainer):
     """Attribute container with schema."""
 
     SCHEMA = {}
+
+    def __init__(self):
+        """Initializes an attribute container with schema."""
+        super().__init__()
+        for attribute_name in self.SCHEMA:
+            setattr(self, attribute_name, None)
 
 
 class YAMLAttributeContainerDefinitionsFile:
@@ -34,9 +42,7 @@ class YAMLAttributeContainerDefinitionsFile:
     * attributes, defines the attributes of the container.
     """
 
-    _SUPPORTED_DATA_TYPES = frozenset(
-        ["AttributeContainerIdentifier", "bool", "int", "str", "timestamp"]
-    )
+    _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
     _SUPPORTED_KEYS = frozenset(["attributes", "name"])
 
@@ -53,25 +59,31 @@ class YAMLAttributeContainerDefinitionsFile:
         Raises:
           ParseError: if the definition is not set or incorrect.
         """
-        if not definition_values:
-            raise errors.ParseError("Missing attribute container definition values.")
+        if not definition_values or not isinstance(definition_values, dict):
+            raise errors.ParseError(
+                "Missing or invalid attribute container definition values."
+            )
 
         different_keys = set(definition_values) - self._SUPPORTED_KEYS
         if different_keys:
-            different_keys = ", ".join(different_keys)
+            different_keys = ", ".join(sorted(different_keys))
             raise errors.ParseError(f"Undefined keys: {different_keys:s}")
 
         container_name = definition_values.get("name")
-        if not container_name:
+        if (
+            not container_name
+            or not isinstance(container_name, str)
+            or not self._IDENTIFIER_RE.match(container_name)
+        ):
             raise errors.ParseError(
-                "Invalid attribute container definition missing name."
+                "Invalid attribute container definition missing or invalid name."
             )
 
         attributes = definition_values.get("attributes")
-        if not attributes:
+        if not attributes or not isinstance(attributes, list):
             raise errors.ParseError(
                 f"Invalid attribute container definition: {container_name:s} "
-                f"missing attributes."
+                f"missing or invalid attributes."
             )
 
         class_name = "".join([element.title() for element in container_name.split("_")])
@@ -80,14 +92,26 @@ class YAMLAttributeContainerDefinitionsFile:
         container_schema = {}
 
         for attribute_index, attribute_values in enumerate(attributes):
-            attribute_name = attribute_values.get("name")
-            if not attribute_name:
+            if not isinstance(attribute_values, dict):
                 raise errors.ParseError(
-                    f"Invalid attribute container definition: {container_name:s} name "
-                    f"missing of attribute: {attribute_index:d}."
+                    f"Invalid attribute container definition: {container_name:s} "
+                    f"invalid attribute at index: {attribute_index:d}."
                 )
 
-            if attribute_name in class_attributes:
+            attribute_name = attribute_values.get("name")
+            if (
+                not attribute_name
+                or not isinstance(attribute_name, str)
+                or not self._IDENTIFIER_RE.match(attribute_name)
+            ):
+                raise errors.ParseError(
+                    f"Invalid attribute container definition: {container_name:s} name "
+                    f"missing or invalid for attribute: {attribute_index:d}."
+                )
+
+            if attribute_name in container_schema or hasattr(
+                AttributeContainerWithSchema, attribute_name
+            ):
                 raise errors.ParseError(
                     f"Invalid attribute container definition: {container_name:s} "
                     f"attribute: {attribute_name:s} already set."
@@ -107,7 +131,6 @@ class YAMLAttributeContainerDefinitionsFile:
                     f"{attribute_data_type:s}."
                 )
 
-            class_attributes[attribute_name] = None
             container_schema[attribute_name] = attribute_data_type
 
         class_attributes["SCHEMA"] = container_schema

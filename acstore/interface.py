@@ -2,6 +2,7 @@
 
 import abc
 import collections
+import copy
 
 from acstore.containers import manager as containers_manager
 
@@ -57,8 +58,9 @@ class AttributeContainerStore:
         Returns:
           int: next sequence number.
         """
-        self._attribute_container_sequence_numbers[container_type] += 1
-        return self._attribute_container_sequence_numbers[container_type]
+        lookup_type = container_type.lower()
+        self._attribute_container_sequence_numbers[lookup_type] += 1
+        return self._attribute_container_sequence_numbers[lookup_type]
 
     def _GetAttributeContainerSchema(self, container_type):
         """Retrieves the schema of an attribute container.
@@ -102,7 +104,7 @@ class AttributeContainerStore:
           container_type (str): attribute container type.
           next_sequence_number (int): next sequence number.
         """
-        self._attribute_container_sequence_numbers[container_type] = (
+        self._attribute_container_sequence_numbers[container_type.lower()] = (
             next_sequence_number
         )
 
@@ -247,11 +249,15 @@ class AttributeContainerStoreWithReadCache(AttributeContainerStore):
           attribute_container (AttributeContainer): attribute container.
           index (int): attribute container index.
         """
-        if len(self._attribute_container_cache) >= self._MAXIMUM_CACHED_CONTAINERS:
+        container_type = attribute_container.CONTAINER_TYPE.lower()
+        lookup_key = f"{container_type:s}.{index:d}"
+        if (
+            lookup_key not in self._attribute_container_cache
+            and len(self._attribute_container_cache) >= self._MAXIMUM_CACHED_CONTAINERS
+        ):
             self._attribute_container_cache.popitem(last=True)
 
-        lookup_key = f"{attribute_container.CONTAINER_TYPE:s}.{index:d}"
-        self._attribute_container_cache[lookup_key] = attribute_container
+        self._attribute_container_cache[lookup_key] = copy.deepcopy(attribute_container)
         self._attribute_container_cache.move_to_end(lookup_key, last=False)
 
     def _GetCachedAttributeContainer(self, container_type, index):
@@ -264,8 +270,11 @@ class AttributeContainerStoreWithReadCache(AttributeContainerStore):
         Returns:
           AttributeContainer: attribute container or None if not available.
         """
-        lookup_key = f"{container_type:s}.{index:d}"
+        lookup_type = container_type.lower()
+        lookup_key = f"{lookup_type:s}.{index:d}"
         attribute_container = self._attribute_container_cache.get(lookup_key)
         if attribute_container:
             self._attribute_container_cache.move_to_end(lookup_key, last=False)
-        return attribute_container
+            return copy.deepcopy(attribute_container)
+
+        return None

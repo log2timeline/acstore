@@ -72,33 +72,67 @@ class AttributeContainerStoreWithReadCacheTest(test_lib.BaseTestCase):
     def testCacheAttributeContainerByIndex(self):
         """Tests the _CacheAttributeContainerByIndex function."""
         attribute_container = test_lib.TestAttributeContainer()
+        attribute_container.attribute = "original"
 
-        with test_lib.TempDirectory():
-            test_store = interface.AttributeContainerStoreWithReadCache()
+        test_store = interface.AttributeContainerStoreWithReadCache()
 
-            self.assertEqual(len(test_store._attribute_container_cache), 0)
+        self.assertEqual(len(test_store._attribute_container_cache), 0)
 
-            test_store._CacheAttributeContainerByIndex(attribute_container, 0)
-            self.assertEqual(len(test_store._attribute_container_cache), 1)
+        test_store._CacheAttributeContainerByIndex(attribute_container, 0)
+        self.assertEqual(len(test_store._attribute_container_cache), 1)
+
+        # Mutating the caller's object must not mutate the cached copy.
+        attribute_container.attribute = "mutated"
+        cached_container = test_store._GetCachedAttributeContainer(
+            attribute_container.CONTAINER_TYPE, 0
+        )
+        self.assertEqual(cached_container.attribute, "original")
+
+        # Updating an existing key at capacity must not evict another entry.
+        setattr(test_store, "_MAXIMUM_CACHED_CONTAINERS", 2)
+        test_store._CacheAttributeContainerByIndex(attribute_container, 1)
+        test_store._CacheAttributeContainerByIndex(attribute_container, 0)
+        self.assertEqual(len(test_store._attribute_container_cache), 2)
+        self.assertIsNotNone(
+            test_store._GetCachedAttributeContainer(
+                attribute_container.CONTAINER_TYPE, 1
+            )
+        )
+
+        # Inserting a new key at capacity evicts the least-recently-used entry.
+        test_store._CacheAttributeContainerByIndex(attribute_container, 2)
+        self.assertEqual(len(test_store._attribute_container_cache), 2)
+        self.assertIsNone(
+            test_store._GetCachedAttributeContainer(
+                attribute_container.CONTAINER_TYPE, 0
+            )
+        )
 
     def testGetCachedAttributeContainer(self):
         """Tests the _GetCachedAttributeContainer function."""
         attribute_container = test_lib.TestAttributeContainer()
+        attribute_container.attribute = "initial"
 
-        with test_lib.TempDirectory():
-            test_store = interface.AttributeContainerStoreWithReadCache()
+        test_store = interface.AttributeContainerStoreWithReadCache()
 
-            cached_container = test_store._GetCachedAttributeContainer(
-                attribute_container.CONTAINER_TYPE, 1
-            )
-            self.assertIsNone(cached_container)
+        cached_container = test_store._GetCachedAttributeContainer(
+            attribute_container.CONTAINER_TYPE, 1
+        )
+        self.assertIsNone(cached_container)
 
-            test_store._CacheAttributeContainerByIndex(attribute_container, 1)
+        test_store._CacheAttributeContainerByIndex(attribute_container, 1)
 
-            cached_container = test_store._GetCachedAttributeContainer(
-                attribute_container.CONTAINER_TYPE, 1
-            )
-            self.assertIsNotNone(cached_container)
+        cached_container = test_store._GetCachedAttributeContainer(
+            attribute_container.CONTAINER_TYPE, 1
+        )
+        self.assertIsNotNone(cached_container)
+
+        # Mutating the returned copy must not affect later reads.
+        cached_container.attribute = "changed"
+        second_copy = test_store._GetCachedAttributeContainer(
+            attribute_container.CONTAINER_TYPE, 1
+        )
+        self.assertEqual(second_copy.attribute, "initial")
 
 
 if __name__ == "__main__":
