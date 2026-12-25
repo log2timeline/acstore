@@ -1202,6 +1202,9 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
                 container = test_store.GetAttributeContainerByIndex("bogus", 0)
                 self.assertIsNone(container)
 
+                # Test reading from the database instead of the write cache.
+                test_store._CommitWriteCache(attribute_container.CONTAINER_TYPE)
+
                 profiler = profilers.StorageProfiler("by_index", temp_directory)
                 profiler.Start()
                 test_store.SetStorageProfiler(profiler)
@@ -1229,6 +1232,60 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
                         attribute_container.CONTAINER_TYPE, 0
                     )
 
+            finally:
+                test_store.Close()
+
+    def testGetAttributeContainerByIndexFromWriteCache(self):
+        """Tests the GetAttributeContainerByIndex function on the write cache."""
+        container_type = test_lib.TestAttributeContainer.CONTAINER_TYPE
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "write_cache.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                # Add more attribute containers than fit in the write cache, so that
+                # some are stored in the database and others only in the write cache.
+                number_of_containers = test_store._MAXIMUM_WRITE_CACHE_SIZE + 10
+                for index in range(number_of_containers):
+                    attribute_container = test_lib.TestAttributeContainer()
+                    attribute_container.attribute = f"value{index:d}"
+                    test_store.AddAttributeContainer(attribute_container)
+
+                write_cache_size = len(test_store._write_cache[container_type])
+                self.assertGreater(write_cache_size, 1)
+                self.assertLess(write_cache_size, number_of_containers)
+
+                for index in range(number_of_containers):
+                    container = test_store.GetAttributeContainerByIndex(
+                        container_type, index
+                    )
+                    self.assertEqual(container.attribute, f"value{index:d}")
+
+                    identifier = container.GetIdentifier()
+                    self.assertEqual(identifier.sequence_number, index + 1)
+
+                container = test_store.GetAttributeContainerByIndex(
+                    container_type, number_of_containers
+                )
+                self.assertIsNone(container)
+
+                # Test that reading does not commit the write cache.
+                self.assertEqual(
+                    len(test_store._write_cache[container_type]), write_cache_size
+                )
+            finally:
+                test_store.Close()
+
+            test_store.Open(path=test_path, read_only=True)
+
+            try:
+                containers = list(test_store.GetAttributeContainers(container_type))
+                self.assertEqual(
+                    [container.attribute for container in containers],
+                    [f"value{index:d}" for index in range(number_of_containers)],
+                )
             finally:
                 test_store.Close()
 
