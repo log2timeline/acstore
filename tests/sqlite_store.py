@@ -1474,6 +1474,43 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
             finally:
                 test_store.Close()
 
+    def testReadCacheCopies(self):
+        """Tests that only a writable store copies cached containers."""
+        attribute_container = test_lib.TestAttributeContainer()
+        attribute_container.attribute = "original"
+        container_type = attribute_container.CONTAINER_TYPE
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "read_cache.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                test_store.AddAttributeContainer(attribute_container)
+                self.assertEqual(len(test_store._attribute_container_cache), 0)
+
+                container = test_store.GetAttributeContainerByIndex(container_type, 0)
+                self.assertIsNot(container, attribute_container)
+                self.assertEqual(len(test_store._attribute_container_cache), 1)
+
+                container.attribute = "changed"
+                container = test_store.GetAttributeContainerByIndex(container_type, 0)
+                self.assertEqual(container.attribute, "original")
+            finally:
+                test_store.Close()
+
+            test_store.Open(path=test_path, read_only=True)
+
+            try:
+                container = test_store.GetAttributeContainerByIndex(container_type, 0)
+                self.assertEqual(container.attribute, "original")
+                self.assertIs(
+                    test_store.GetAttributeContainerByIndex(container_type, 0),
+                    container,
+                )
+            finally:
+                test_store.Close()
+
     def testReadCacheIsolatesReusedContainers(self):
         """Tests that reusing a container object does not corrupt cached reads."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:

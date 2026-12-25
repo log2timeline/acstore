@@ -1042,9 +1042,9 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         identifier = containers_interface.AttributeContainerIdentifier(
             name=container.CONTAINER_TYPE, sequence_number=next_sequence_number
         )
+        # Note that the container is not added to the read cache, since that requires a
+        # copy and most containers are not read by the store that wrote them.
         container.SetIdentifier(identifier)
-
-        self._CacheAttributeContainerByIndex(container, next_sequence_number - 1)
 
     @classmethod
     def CheckSupportedFormat(cls, path):
@@ -1333,6 +1333,10 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
             self._connection = connection
             self._cursor = connection.cursor()
             self._read_only = read_only
+
+            # Copying cached attribute containers has a significant impact on the
+            # performance and changes cannot be written to a read-only store.
+            self._copy_cached_containers = not read_only
 
             if read_only:
                 self._ReadAndCheckStorageMetadata(check_readable_only=True)

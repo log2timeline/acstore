@@ -241,14 +241,21 @@ class AttributeContainerStoreWithReadCache(AttributeContainerStore):
         """Initializes an attribute container store with read cache."""
         super().__init__()
         self._attribute_container_cache = collections.OrderedDict()
+        self._copy_cached_containers = True
 
     def _CacheAttributeContainerByIndex(self, attribute_container, index):
         """Caches a specific attribute container.
+
+        The attribute container is copied, so that changes made by the caller do not
+        affect the cache, unless the store is read-only.
 
         Args:
           attribute_container (AttributeContainer): attribute container.
           index (int): attribute container index.
         """
+        if self._copy_cached_containers:
+            attribute_container = copy.deepcopy(attribute_container)
+
         container_type = attribute_container.CONTAINER_TYPE.lower()
         lookup_key = f"{container_type:s}.{index:d}"
         if (
@@ -257,11 +264,14 @@ class AttributeContainerStoreWithReadCache(AttributeContainerStore):
         ):
             self._attribute_container_cache.popitem(last=True)
 
-        self._attribute_container_cache[lookup_key] = copy.deepcopy(attribute_container)
+        self._attribute_container_cache[lookup_key] = attribute_container
         self._attribute_container_cache.move_to_end(lookup_key, last=False)
 
     def _GetCachedAttributeContainer(self, container_type, index):
         """Retrieves a specific cached attribute container.
+
+        The attribute container is copied, so that changes made by the caller do not
+        affect the cache, unless the store is read-only.
 
         Args:
           container_type (str): attribute container type.
@@ -275,6 +285,7 @@ class AttributeContainerStoreWithReadCache(AttributeContainerStore):
         attribute_container = self._attribute_container_cache.get(lookup_key)
         if attribute_container:
             self._attribute_container_cache.move_to_end(lookup_key, last=False)
-            return copy.deepcopy(attribute_container)
+            if self._copy_cached_containers:
+                attribute_container = copy.deepcopy(attribute_container)
 
-        return None
+        return attribute_container

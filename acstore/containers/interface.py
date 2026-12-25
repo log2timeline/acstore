@@ -1,6 +1,7 @@
 """The attribute container interface."""
 
 import ast
+import copy
 
 
 class AttributeContainerIdentifier:
@@ -25,6 +26,21 @@ class AttributeContainerIdentifier:
         super().__init__()
         self.name = name
         self.sequence_number = sequence_number
+
+    def __deepcopy__(self, memo):
+        """Creates a deep copy.
+
+        Args:
+          memo (dict[int, object]): objects that already have been copied.
+
+        Returns:
+          AttributeContainerIdentifier: copy of the identifier.
+        """
+        identifier = self.__class__(
+            name=self.name, sequence_number=self.sequence_number
+        )
+        memo[id(self)] = identifier
+        return identifier
 
     def CopyFromString(self, identifier_string):
         """Copies the identifier from a string representation.
@@ -72,6 +88,9 @@ class AttributeContainer:
 
     _MISSING_ATTRIBUTE = object()
 
+    # Types of attribute values that do not need to be copied by a deep copy.
+    _IMMUTABLE_TYPES = frozenset([bool, bytes, float, int, str, type(None)])
+
     # Names of protected attributes, those with a leading underscore, that
     # should be serialized.
     _SERIALIZABLE_PROTECTED_ATTRIBUTES = []
@@ -87,6 +106,30 @@ class AttributeContainer:
         self._identifier = AttributeContainerIdentifier(
             name=self.CONTAINER_TYPE, sequence_number=id(self)
         )
+
+    def __deepcopy__(self, memo):
+        """Creates a deep copy.
+
+        This does the same as the default deep copy, but is faster since values of
+        immutable types are not copied individually.
+
+        Args:
+          memo (dict[int, object]): objects that already have been copied.
+
+        Returns:
+          AttributeContainer: copy of the attribute container.
+        """
+        container = self.__class__.__new__(self.__class__)
+        memo[id(self)] = container
+
+        attributes = container.__dict__
+        for name, value in self.__dict__.items():
+            if value.__class__ not in self._IMMUTABLE_TYPES:
+                value = copy.deepcopy(value, memo)
+
+            attributes[name] = value
+
+        return container
 
     def _EvaluateExpressionBool(self, ast_node, namespace):
         """Evaluates an AST expression node as a boolean.

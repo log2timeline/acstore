@@ -2,6 +2,7 @@
 """Tests for the attribute container interface."""
 
 import ast
+import copy
 import unittest
 
 from acstore.containers import interface
@@ -11,6 +12,17 @@ from tests import test_lib
 
 class AttributeContainerIdentifierTest(test_lib.BaseTestCase):
     """Tests for the attribute container identifier."""
+
+    def testDeepCopy(self):
+        """Tests the __deepcopy__ function."""
+        identifier = interface.AttributeContainerIdentifier(
+            name="test_container", sequence_number=42
+        )
+        identifier_copy = copy.deepcopy(identifier)
+        self.assertIsNot(identifier_copy, identifier)
+
+        identifier.sequence_number = 43
+        self.assertEqual(identifier_copy.CopyToString(), "test_container.42")
 
     def testCopyFromString(self):
         """Tests the CopyFromString function."""
@@ -38,6 +50,33 @@ class AttributeContainerTest(test_lib.BaseTestCase):
     """Tests for the attribute container interface."""
 
     # pylint: disable=protected-access
+
+    def testDeepCopy(self):
+        """Tests the __deepcopy__ function."""
+        attribute_container = test_lib.TestAttributeContainer()
+        attribute_container.SetIdentifier(
+            interface.AttributeContainerIdentifier(
+                name="test_container", sequence_number=1
+            )
+        )
+        attribute_container.attribute = "original"
+        attribute_container.values = [{"key": ["value"]}]
+        attribute_container.same_values = attribute_container.values
+        attribute_container.container = attribute_container
+
+        container_copy = copy.deepcopy(attribute_container)
+        self.assertIsInstance(container_copy, test_lib.TestAttributeContainer)
+        self.assertIsNot(container_copy, attribute_container)
+        self.assertIs(container_copy.container, container_copy)
+        self.assertIs(container_copy.same_values, container_copy.values)
+
+        attribute_container.attribute = "changed"
+        attribute_container.values[0]["key"].append("changed")
+        attribute_container.GetIdentifier().sequence_number = 2
+
+        self.assertEqual(container_copy.attribute, "original")
+        self.assertEqual(container_copy.values, [{"key": ["value"]}])
+        self.assertEqual(container_copy.GetIdentifier().sequence_number, 1)
 
     def testCopyFromDict(self):
         """Tests the CopyFromDict function."""
