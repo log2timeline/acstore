@@ -1961,6 +1961,32 @@ class SQLiteAttributeContainerStoreWithAttributeSerializerTest(test_lib.BaseTest
             },
         )
 
+    def testWriteWithInvalidStorageDataType(self):
+        """Tests writing with an invalid storage data type."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "acstore.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                for value in ("   ", int, "INTEGER, extra TEXT", "INTEGER NOT NULL"):
+
+                    class _TestSQLiteInvalidAttributeSerializer(
+                        _TestSQLiteReferenceAttributeSerializer
+                    ):
+                        """SQLite attribute serializer for testing purposes."""
+
+                        STORAGE_DATA_TYPE = value
+
+                    self._RegisterSQLiteAttributeSerializer(
+                        _TestSQLiteInvalidAttributeSerializer()
+                    )
+                    with self.assertRaisesRegex(OSError, "storage data type"):
+                        test_store.AddAttributeContainer(self._CreateTestContainer(1))
+
+            finally:
+                test_store.Close()
+
     def testWriteWithJSONAttributeSerializer(self):
         """Tests writing with a JSON attribute serializer."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:

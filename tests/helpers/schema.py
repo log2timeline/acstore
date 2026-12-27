@@ -13,6 +13,24 @@ class SchemaHelperTest(shared_test_lib.BaseTestCase):
 
     # pylint: disable=protected-access
 
+    def testGetAttributeSerializers(self):
+        """Tests the GetAttributeSerializers function."""
+        serializers = {"json": object(), "sqlite": object()}
+        schema.SchemaHelper.RegisterDataType("test", serializers)
+
+        try:
+            result = schema.SchemaHelper.GetAttributeSerializers("test")
+            self.assertEqual(result, serializers)
+
+        finally:
+            schema.SchemaHelper.DeregisterDataType("test")
+
+        result = schema.SchemaHelper.GetAttributeSerializers("str")
+        self.assertEqual(result, {})
+
+        result = schema.SchemaHelper.GetAttributeSerializers("test")
+        self.assertEqual(result, {})
+
     def testHasDataType(self):
         """Tests the HasDataType function."""
         result = schema.SchemaHelper.HasDataType("str")

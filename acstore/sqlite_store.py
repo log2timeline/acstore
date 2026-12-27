@@ -182,7 +182,7 @@ class SQLiteAttributeSerializer(
 
     An attribute serializer registered for the "sqlite" serialization method stores the
     values of a schema data type in a column of STORAGE_DATA_TYPE instead of as JSON in
-    a TEXT column.
+    a TEXT column. STORAGE_DATA_TYPE must be a single word, such as INTEGER.
     """
 
     STORAGE_DATA_TYPE = "TEXT"
@@ -225,15 +225,14 @@ class SQLiteSchemaHelper:
                 value = bool(value)
 
             elif data_type not in self._MAPPINGS:
-                serializer = schema_helper.SchemaHelper.GetAttributeSerializer(
-                    data_type, "sqlite"
+                serializers = schema_helper.SchemaHelper.GetAttributeSerializers(
+                    data_type
                 )
+                serializer = serializers.get("sqlite")
                 if serializer:
                     return serializer.DeserializeValue(value)
 
-                serializer = schema_helper.SchemaHelper.GetAttributeSerializer(
-                    data_type, "json"
-                )
+                serializer = serializers.get("json")
                 if not serializer:
                     raise OSError(f"Unsupported data type: {data_type:s}")
 
@@ -286,15 +285,14 @@ class SQLiteSchemaHelper:
                 value = int(value)
 
             elif data_type not in self._MAPPINGS:
-                serializer = schema_helper.SchemaHelper.GetAttributeSerializer(
-                    data_type, "sqlite"
+                serializers = schema_helper.SchemaHelper.GetAttributeSerializers(
+                    data_type
                 )
+                serializer = serializers.get("sqlite")
                 if serializer:
                     return serializer.SerializeValue(value)
 
-                serializer = schema_helper.SchemaHelper.GetAttributeSerializer(
-                    data_type, "json"
-                )
+                serializer = serializers.get("json")
                 if not serializer:
                     raise OSError(f"Unsupported data type: {data_type:s}")
 
@@ -515,6 +513,15 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         for name, data_type in column_types:
             quoted_name = self._QuoteIdentifier(name)
             storage_data_type = self._schema_helper.GetStorageDataType(data_type)
+            if not isinstance(storage_data_type, str) or not self._IDENTIFIER_RE.match(
+                storage_data_type
+            ):
+                raise OSError(
+                    f"Unsupported storage data type: {storage_data_type!s} of "
+                    f"attribute container type: {container_type:s} attribute: "
+                    f"{name:s}"
+                )
+
             column_definitions.append(f"{quoted_name:s} {storage_data_type:s}")
 
         quoted_table_name = self._QuoteIdentifier(container_type)
