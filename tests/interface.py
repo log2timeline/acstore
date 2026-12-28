@@ -227,6 +227,16 @@ class AttributeContainerStoreWithReadCacheTest(test_lib.BaseTestCase):
         )
         self.assertEqual(second_copy.attribute, "initial")
 
+        # When _copy_cached_containers is False, cached instances are shared.
+        test_store._copy_cached_containers = False
+        shared_container = test_lib.TestAttributeContainer()
+        shared_container.attribute = "shared"
+        test_store._CacheAttributeContainerByIndex(shared_container, 2)
+        self.assertIs(
+            test_store._GetCachedAttributeContainer(shared_container.CONTAINER_TYPE, 2),
+            shared_container,
+        )
+
     def testIsPlainDictType(self):
         """Tests the _IsPlainDictType function."""
         self.assertTrue(interface._IsPlainDictType(_TestNestedObject))
