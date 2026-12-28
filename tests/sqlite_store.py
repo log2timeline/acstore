@@ -9,6 +9,7 @@ import sqlite3
 import stat
 import tempfile
 import unittest
+from unittest import mock
 
 from acstore import interface
 from acstore import profilers
@@ -1733,6 +1734,34 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
 
             self.assertGreater(len(lines), 1)
 
+    def testGetExistingTableNames(self):
+        """Tests the _GetExistingTableNames function."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "tables.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                self.assertEqual(test_store._GetExistingTableNames(), {"metadata"})
+
+                container = test_lib.TestAttributeContainer()
+                test_store.AddAttributeContainer(container)
+                table_names = test_store._GetExistingTableNames()
+                self.assertIn("metadata", table_names)
+                self.assertIn("test_container", table_names)
+
+                original_cursor = test_store._cursor
+                failing_cursor = mock.Mock()
+                failing_cursor.execute.side_effect = sqlite3.OperationalError("locked")
+                test_store._cursor = failing_cursor
+                try:
+                    with self.assertRaises(OSError):
+                        test_store._GetExistingTableNames()
+                finally:
+                    test_store._cursor = original_cursor
+            finally:
+                test_store.Close()
+
     def testWALModeAndReadOnlyDirectoryAfterClose(self):
         """Tests WAL mode during writes and clean single-file state after Close."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
@@ -1770,6 +1799,95 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
                     read_only_store.Close()
             finally:
                 os.chmod(temp_directory, stat.S_IRWXU)
+
+    def testWALModeFallbackAndCloseWhenLocked(self):
+        """Tests WAL pragma fallbacks during Open and Close."""
+        real_connect = sqlite3.connect
+
+        class _WALInterceptConnection:
+            """Connection proxy that intercepts PRAGMA journal_mode=WAL."""
+
+            def __init__(self, connection, wal_behavior):
+                """Initializes a WAL-intercepting connection proxy."""
+                self._connection = connection
+                self._wal_behavior = wal_behavior
+
+            def execute(self, sql, *args, **kwargs):  # pylint: disable=invalid-name
+                """Executes SQL, intercepting PRAGMA journal_mode=WAL."""
+                if sql == "PRAGMA journal_mode=WAL":
+                    if isinstance(self._wal_behavior, Exception):
+                        raise self._wal_behavior
+                    cursor = mock.Mock()
+                    cursor.fetchone.return_value = self._wal_behavior
+                    return cursor
+                return self._connection.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                """Delegates attribute access to the underlying connection."""
+                return getattr(self._connection, name)
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            # When SQLite declines WAL mode (e.g. returns "delete"), Open still
+            # succeeds with _is_wal_mode False.
+            non_wal_path = os.path.join(temp_directory, "non_wal.sqlite")
+            with mock.patch.object(
+                sqlite3,
+                "connect",
+                side_effect=lambda *args, **kwargs: _WALInterceptConnection(
+                    real_connect(*args, **kwargs), ("delete",)
+                ),
+            ):
+                test_store = sqlite_store.SQLiteAttributeContainerStore()
+                test_store.Open(path=non_wal_path, read_only=False)
+                try:
+                    self.assertFalse(test_store._is_wal_mode)
+                finally:
+                    test_store.Close()
+
+            # When PRAGMA journal_mode=WAL raises OperationalError, Open falls
+            # back cleanly with _is_wal_mode False.
+            wal_error_path = os.path.join(temp_directory, "wal_error.sqlite")
+            with mock.patch.object(
+                sqlite3,
+                "connect",
+                side_effect=lambda *args, **kwargs: _WALInterceptConnection(
+                    real_connect(*args, **kwargs),
+                    sqlite3.OperationalError("wal unsupported"),
+                ),
+            ):
+                test_store = sqlite_store.SQLiteAttributeContainerStore()
+                test_store.Open(path=wal_error_path, read_only=False)
+                try:
+                    self.assertFalse(test_store._is_wal_mode)
+                finally:
+                    test_store.Close()
+
+            # When another connection holds a read transaction during Close,
+            # PRAGMA journal_mode=DELETE raises OperationalError and Close
+            # ignores it cleanly.
+            locked_path = os.path.join(temp_directory, "wal_locked.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=locked_path, read_only=False)
+            reader = None
+            try:
+                container = test_lib.TestAttributeContainer()
+                container.attribute = "locked_value"
+                test_store.AddAttributeContainer(container)
+                test_store._Flush()
+                test_store._connection.execute("PRAGMA busy_timeout=0")
+
+                reader = sqlite3.connect(locked_path)
+                reader.execute("BEGIN")
+                reader.execute("SELECT key, value FROM metadata").fetchall()
+
+                test_store.Close()
+                self.assertFalse(test_store._is_open)
+                self.assertFalse(test_store._is_wal_mode)
+            finally:
+                if reader is not None:
+                    reader.close()
+                if test_store._is_open:
+                    test_store.Close()
 
 
 if __name__ == "__main__":

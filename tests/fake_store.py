@@ -94,6 +94,7 @@ class FakeAttributeContainerStoreTest(test_lib.BaseTestCase):
     def testAddAttributeContainer(self):
         """Tests the AddAttributeContainer function."""
         attribute_container = test_lib.TestAttributeContainer()
+        attribute_container.attribute = "first"
 
         test_store = fake_store.FakeAttributeContainerStore()
         test_store.Open()
@@ -104,11 +105,43 @@ class FakeAttributeContainerStoreTest(test_lib.BaseTestCase):
         self.assertEqual(number_of_containers, 0)
 
         test_store.AddAttributeContainer(attribute_container)
+        attribute_container.attribute = "mutated_after_add"
+
+        second_container = test_lib.TestAttributeContainer()
+        second_container.attribute = "second"
+        test_store.AddAttributeContainer(second_container)
 
         number_of_containers = test_store.GetNumberOfAttributeContainers(
             attribute_container.CONTAINER_TYPE
         )
-        self.assertEqual(number_of_containers, 1)
+        self.assertEqual(number_of_containers, 2)
+
+        # Verify CopyAttributeContainer isolation on write and all read paths.
+        by_index = test_store.GetAttributeContainerByIndex(
+            attribute_container.CONTAINER_TYPE, 0
+        )
+        self.assertEqual(by_index.attribute, "first")
+        by_index.attribute = "mutated_by_index"
+
+        by_identifier = test_store.GetAttributeContainerByIdentifier(
+            attribute_container.CONTAINER_TYPE, attribute_container.GetIdentifier()
+        )
+        self.assertEqual(by_identifier.attribute, "first")
+        by_identifier.attribute = "mutated_by_identifier"
+
+        filtered = list(
+            test_store.GetAttributeContainers(
+                attribute_container.CONTAINER_TYPE,
+                filter_expression='attribute == "first"',
+            )
+        )
+        self.assertEqual(len(filtered), 1)
+        filtered[0].attribute = "mutated_from_filter"
+
+        reloaded = test_store.GetAttributeContainerByIndex(
+            attribute_container.CONTAINER_TYPE, 0
+        )
+        self.assertEqual(reloaded.attribute, "first")
 
         test_store.Close()
 
