@@ -323,6 +323,7 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         self._connection = None
         self._cursor = None
         self._is_open = False
+        self._is_wal_mode = False
         self._loaded_container_types = set()
         self._read_only = True
         self._schema_helper = SQLiteSchemaHelper()
@@ -705,6 +706,22 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
             self._cached_schemas[lookup_type] = cached_schema
 
         return cached_schema
+
+    def _GetExistingTableNames(self):
+        """Retrieves the lower-case names of existing tables.
+
+        Returns:
+          set[str]: lower-case table names.
+
+        Raises:
+          OSError: when there is an error querying the attribute container store.
+        """
+        try:
+            self._cursor.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+            raise OSError("Unable to query attribute container store") from exception
+
+        return {row[0].lower() for row in self._cursor.fetchall() if row and row[0]}
 
     def _GetNumberOfAttributeContainerRows(self, container_type):
         """Retrieves the number of attribute container rows.
@@ -1104,6 +1121,14 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         try:
             if self._connection:
                 self._Flush()
+                if not self._read_only and self._is_wal_mode:
+                    try:
+                        # Checkpoint the WAL and switch back to DELETE mode so
+                        # the closed store is a single self-contained file that
+                        # can be opened read-only even on read-only media.
+                        self._connection.execute("PRAGMA journal_mode=DELETE")
+                    except sqlite3.OperationalError:
+                        pass
 
         finally:
             if self._connection:
@@ -1117,6 +1142,7 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
             self._attribute_container_cache.clear()
             self._attribute_container_sequence_numbers.clear()
             self._is_open = False
+            self._is_wal_mode = False
 
     def GetAttributeContainerByIdentifier(self, container_type, identifier):
         """Retrieves a specific type of container with a specific identifier.
@@ -1321,8 +1347,17 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
 
         try:
             if not read_only:
+                # Use WAL journal mode with synchronous=NORMAL so writes remain
+                # crash-safe without forcing an fsync on every commit.
                 try:
-                    # Balance durability against bulk insert throughput.
+                    journal_cursor = connection.execute("PRAGMA journal_mode=WAL")
+                    journal_row = journal_cursor.fetchone()
+                    if journal_row and str(journal_row[0]).lower() == "wal":
+                        self._is_wal_mode = True
+                except (sqlite3.InterfaceError, sqlite3.OperationalError):
+                    pass
+
+                try:
                     connection.execute("PRAGMA synchronous=NORMAL")
 
                 except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
@@ -1334,11 +1369,13 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
             self._cursor = connection.cursor()
             self._read_only = read_only
 
+            is_new_store = False
             if read_only:
                 self._ReadAndCheckStorageMetadata(check_readable_only=True)
             else:
                 if not self._HasTable("metadata"):
                     self._WriteMetadata()
+                    is_new_store = True
                 else:
                     self._ReadAndCheckStorageMetadata()
 
@@ -1348,16 +1385,23 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
 
                 self._connection.commit()
 
+            existing_tables = set() if is_new_store else self._GetExistingTableNames()
+
             # Initialize next_sequence_number based on the file contents so that
             # AttributeContainerIdentifier points to the correct attribute container.
             for container_type in self._containers_manager.GetContainerTypes():
-                next_sequence_number = self._GetNumberOfAttributeContainerRows(
-                    container_type
-                )
+                lookup_type = container_type.lower()
+                if lookup_type in existing_tables:
+                    next_sequence_number = self._GetNumberOfAttributeContainerRows(
+                        container_type
+                    )
+                else:
+                    next_sequence_number = 0
+
                 self._SetAttributeContainerNextSequenceNumber(
                     container_type, next_sequence_number
                 )
-                self._loaded_container_types.add(container_type.lower())
+                self._loaded_container_types.add(lookup_type)
 
             self._is_open = True
 
@@ -1366,5 +1410,6 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
                 connection.close()
                 self._connection = None
                 self._cursor = None
+                self._is_wal_mode = False
                 self._loaded_container_types.clear()
                 self._read_only = True

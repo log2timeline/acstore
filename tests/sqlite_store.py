@@ -6,6 +6,7 @@ import gc
 import gzip
 import os
 import sqlite3
+import stat
 import tempfile
 import unittest
 
@@ -1731,6 +1732,44 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
                 lines = profile_file.readlines()
 
             self.assertGreater(len(lines), 1)
+
+    def testWALModeAndReadOnlyDirectoryAfterClose(self):
+        """Tests WAL mode during writes and clean single-file state after Close."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "wal_lifecycle.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                journal_mode = test_store._connection.execute(
+                    "PRAGMA journal_mode"
+                ).fetchone()[0]
+                self.assertEqual(journal_mode.lower(), "wal")
+                self.assertTrue(test_store._is_wal_mode)
+
+                container = test_lib.TestAttributeContainer()
+                container.attribute = "durable_value"
+                test_store.AddAttributeContainer(container)
+            finally:
+                test_store.Close()
+
+            self.assertFalse(test_store._is_wal_mode)
+            self.assertEqual(os.listdir(temp_directory), ["wal_lifecycle.sqlite"])
+
+            # Verify the closed database opens read-only in a read-only directory.
+            os.chmod(temp_directory, stat.S_IRUSR | stat.S_IXUSR)
+            try:
+                read_only_store = sqlite_store.SQLiteAttributeContainerStore()
+                read_only_store.Open(path=test_path, read_only=True)
+                try:
+                    loaded = read_only_store.GetAttributeContainerByIndex(
+                        "test_container", 0
+                    )
+                    self.assertEqual(loaded.attribute, "durable_value")
+                finally:
+                    read_only_store.Close()
+            finally:
+                os.chmod(temp_directory, stat.S_IRWXU)
 
 
 if __name__ == "__main__":

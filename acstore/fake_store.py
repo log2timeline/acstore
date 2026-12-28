@@ -2,7 +2,6 @@
 
 import ast
 import collections
-import copy
 
 from acstore import interface
 from acstore.containers import interface as containers_interface
@@ -33,7 +32,7 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
             lookup_type, {}
         ).values():
             if attribute_container.MatchesExpression(filter_ast):
-                yield copy.deepcopy(attribute_container)
+                yield interface.CopyAttributeContainer(attribute_container)
 
     def _RaiseIfNotReadable(self):
         """Raises if the store is not readable.
@@ -87,7 +86,7 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
             )
 
         # Make sure the fake storage preserves the state of the attribute container.
-        containers[lookup_key] = copy.deepcopy(container)
+        containers[lookup_key] = interface.CopyAttributeContainer(container)
 
     def _WriteNewAttributeContainer(self, container):
         """Writes a new attribute container to the store.
@@ -118,7 +117,7 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
         lookup_key = f"{lookup_type:s}.{next_sequence_number:d}"
 
         # Make sure the fake storage preserves the state of the attribute container.
-        containers[lookup_key] = copy.deepcopy(container)
+        containers[lookup_key] = interface.CopyAttributeContainer(container)
         container_indexes.append(lookup_key)
 
     def Close(self):
@@ -161,7 +160,7 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
         lookup_key = f"{lookup_type:s}.{identifier.sequence_number:d}"
         attribute_container = containers.get(lookup_key)
         if attribute_container:
-            return copy.deepcopy(attribute_container)
+            return interface.CopyAttributeContainer(attribute_container)
 
         return None
 
@@ -189,7 +188,7 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
         container_indexes = self._attribute_container_indexes.get(lookup_type, None)
         lookup_key = container_indexes[index]
 
-        return copy.deepcopy(containers[lookup_key])
+        return interface.CopyAttributeContainer(containers[lookup_key])
 
     def GetAttributeContainers(self, container_type, filter_expression=None):
         """Retrieves a specific type of attribute containers.
