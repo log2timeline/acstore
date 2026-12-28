@@ -295,7 +295,7 @@ class AttributeContainer:
                 return False
         return True
 
-    def CopyAttributeContainer(self):
+    def Copy(self):
         """Creates an isolated deep copy of the attribute container.
 
         Returns:

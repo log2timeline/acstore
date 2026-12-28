@@ -89,7 +89,7 @@ class _TestCustomSetStateObject:
 
 
 class _TestSlottedAttributeContainer(interface.AttributeContainer):
-    """Slotted attribute container for CopyAttributeContainer fallback testing."""
+    """Slotted attribute container for Copy fallback testing."""
 
     CONTAINER_TYPE = "test_slotted_container"
 
@@ -146,8 +146,8 @@ class AttributeContainerTest(test_lib.BaseTestCase):
         self.assertFalse(container_cls._IsPlainDictType(_TestSlottedObject))
         self.assertFalse(container_cls._IsPlainDictType(_TestSlottedAttributeContainer))
 
-    def testCopyAttributeContainer(self):
-        """Tests the CopyAttributeContainer function."""
+    def testCopy(self):
+        """Tests the Copy function."""
         attribute_container = test_lib.TestAttributeContainer()
         attribute_container.SetIdentifier(
             interface.AttributeContainerIdentifier(
@@ -173,7 +173,7 @@ class AttributeContainerTest(test_lib.BaseTestCase):
         attribute_container.custom_obj = _TestCustomDeepCopyObject("custom")
         attribute_container.cycle = attribute_container
 
-        copied = attribute_container.CopyAttributeContainer()
+        copied = attribute_container.Copy()
 
         self.assertIsNot(copied, attribute_container)
         self.assertEqual(copied.GetIdentifier().name, "test_container")
@@ -211,7 +211,7 @@ class AttributeContainerTest(test_lib.BaseTestCase):
 
         # Fallback path when the container class is not a plain __dict__ type.
         slotted_container = _TestSlottedAttributeContainer(slot_values=["item"])
-        copied_slotted = slotted_container.CopyAttributeContainer()
+        copied_slotted = slotted_container.Copy()
         self.assertIsNot(copied_slotted, slotted_container)
         copied_slotted.slot_values.append("changed")
         self.assertEqual(slotted_container.slot_values, ["item"])

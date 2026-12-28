@@ -116,7 +116,7 @@ class FakeAttributeContainerStoreTest(test_lib.BaseTestCase):
         )
         self.assertEqual(number_of_containers, 2)
 
-        # Verify CopyAttributeContainer isolation on write and all read paths.
+        # Verify Copy isolation on write and all read paths.
         by_index = test_store.GetAttributeContainerByIndex(
             attribute_container.CONTAINER_TYPE, 0
         )

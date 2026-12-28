@@ -253,7 +253,7 @@ class AttributeContainerStoreWithReadCache(AttributeContainerStore):
           index (int): attribute container index.
         """
         if self._copy_cached_containers:
-            attribute_container = attribute_container.CopyAttributeContainer()
+            attribute_container = attribute_container.Copy()
 
         container_type = attribute_container.CONTAINER_TYPE.lower()
         lookup_key = f"{container_type:s}.{index:d}"
@@ -285,7 +285,7 @@ class AttributeContainerStoreWithReadCache(AttributeContainerStore):
         if attribute_container:
             self._attribute_container_cache.move_to_end(lookup_key, last=False)
             if self._copy_cached_containers:
-                attribute_container = attribute_container.CopyAttributeContainer()
+                attribute_container = attribute_container.Copy()
 
             return attribute_container
 
