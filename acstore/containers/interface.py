@@ -1,6 +1,8 @@
 """The attribute container interface."""
 
 import ast
+import copy
+import functools
 
 
 class AttributeContainerIdentifier:
@@ -70,7 +72,13 @@ class AttributeContainer:
         ast.NotEq: lambda left, right: left != right,
     }
 
+    _IMMUTABLE_TYPES = frozenset(
+        (type(None), bool, int, float, complex, str, bytes, frozenset, range)
+    )
+
     _MISSING_ATTRIBUTE = object()
+
+    _OBJECT_GETSTATE = getattr(object, "__getstate__", None)
 
     # Names of protected attributes, those with a leading underscore, that
     # should be serialized.
@@ -87,6 +95,87 @@ class AttributeContainer:
         self._identifier = AttributeContainerIdentifier(
             name=self.CONTAINER_TYPE, sequence_number=id(self)
         )
+
+    @classmethod
+    def _CopyValue(cls, value, memo):
+        """Deep-copies a value using fast paths for common attribute types.
+
+        Args:
+          value (object): value to copy.
+          memo (dict[int, object]): memo dictionary mapping original object ids to
+              their copies.
+
+        Returns:
+          object: isolated deep copy of value.
+        """
+        immutable_types = cls._IMMUTABLE_TYPES
+        value_type = type(value)
+        if value_type in immutable_types:
+            return value
+
+        if value_type is AttributeContainerIdentifier:
+            copied_identifier = AttributeContainerIdentifier.__new__(
+                AttributeContainerIdentifier
+            )
+            copied_identifier.name = value.name
+            copied_identifier.sequence_number = value.sequence_number
+            return copied_identifier
+
+        object_id = id(value)
+        if object_id in memo:
+            return memo[object_id]
+
+        if value_type is list:
+            copied_list = []
+            memo[object_id] = copied_list
+            copied_list.extend(
+                item if type(item) in immutable_types else cls._CopyValue(item, memo)
+                for item in value
+            )
+            return copied_list
+
+        if value_type is tuple:
+            if all(type(item) in immutable_types for item in value):
+                return value
+            copied_tuple = tuple(cls._CopyValue(item, memo) for item in value)
+            memo[object_id] = copied_tuple
+            return copied_tuple
+
+        if value_type is dict:
+            copied_dict = {}
+            memo[object_id] = copied_dict
+            for key, item_value in value.items():
+                copied_key = (
+                    key if type(key) in immutable_types else cls._CopyValue(key, memo)
+                )
+                copied_value = (
+                    item_value
+                    if type(item_value) in immutable_types
+                    else cls._CopyValue(item_value, memo)
+                )
+                copied_dict[copied_key] = copied_value
+            return copied_dict
+
+        if value_type is set:
+            copied_set = {
+                item if type(item) in immutable_types else cls._CopyValue(item, memo)
+                for item in value
+            }
+            memo[object_id] = copied_set
+            return copied_set
+
+        if cls._IsPlainDictType(value_type):
+            copied_object = value_type.__new__(value_type)
+            memo[object_id] = copied_object
+            copied_dict = copied_object.__dict__
+            for attribute_name, attribute_value in value.__dict__.items():
+                if type(attribute_value) in immutable_types:
+                    copied_dict[attribute_name] = attribute_value
+                else:
+                    copied_dict[attribute_name] = cls._CopyValue(attribute_value, memo)
+            return copied_object
+
+        return copy.deepcopy(value, memo)
 
     def _EvaluateExpressionBool(self, ast_node, namespace):
         """Evaluates an AST expression node as a boolean.
@@ -171,6 +260,72 @@ class AttributeContainer:
             return operator(operand.value)
 
         raise TypeError(ast_node)
+
+    @staticmethod
+    @functools.lru_cache(maxsize=512)
+    def _IsPlainDictType(value_type):
+        """Determines if a type can be cloned by copying its __dict__ directly.
+
+        Args:
+          value_type (type): type to inspect.
+
+        Returns:
+          bool: True if instances have only __dict__ state and no custom copy or
+              serialization hooks.
+        """
+        if value_type.__new__ is not object.__new__:
+            return False
+        if value_type.__reduce__ is not object.__reduce__:
+            return False
+        if value_type.__reduce_ex__ is not object.__reduce_ex__:
+            return False
+        if (
+            getattr(value_type, "__getstate__", None)
+            is not AttributeContainer._OBJECT_GETSTATE
+        ):
+            return False
+        if (
+            hasattr(value_type, "__deepcopy__")
+            or hasattr(value_type, "__copy__")
+            or hasattr(value_type, "__setstate__")
+        ):
+            return False
+        for base in value_type.__mro__:
+            if "__slots__" in base.__dict__:
+                return False
+        return True
+
+    def CopyAttributeContainer(self):
+        """Creates an isolated deep copy of the attribute container.
+
+        Returns:
+          AttributeContainer: deep copy of the attribute container.
+        """
+        container_type = type(self)
+        if not self._IsPlainDictType(container_type):
+            return copy.deepcopy(self)
+
+        immutable_types = self._IMMUTABLE_TYPES
+        copied_container = container_type.__new__(container_type)
+        copied_dict = copied_container.__dict__
+        memo = None
+        for attribute_name, attribute_value in self.__dict__.items():
+            value_type = type(attribute_value)
+            if value_type in immutable_types:
+                copied_dict[attribute_name] = attribute_value
+            elif value_type is AttributeContainerIdentifier:
+                copied_identifier = AttributeContainerIdentifier.__new__(
+                    AttributeContainerIdentifier
+                )
+                copied_identifier.name = attribute_value.name
+                copied_identifier.sequence_number = attribute_value.sequence_number
+                copied_dict[attribute_name] = copied_identifier
+            else:
+                if memo is None:
+                    memo = {id(self): copied_container}
+                copied_dict[attribute_name] = self._CopyValue(attribute_value, memo)
+
+        return copied_container
 
     def CopyFromDict(self, attributes):
         """Copies the attribute container from a dictionary.

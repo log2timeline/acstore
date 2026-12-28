@@ -32,7 +32,7 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
             lookup_type, {}
         ).values():
             if attribute_container.MatchesExpression(filter_ast):
-                yield interface.CopyAttributeContainer(attribute_container)
+                yield attribute_container.CopyAttributeContainer()
 
     def _RaiseIfNotReadable(self):
         """Raises if the store is not readable.
@@ -86,7 +86,7 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
             )
 
         # Make sure the fake storage preserves the state of the attribute container.
-        containers[lookup_key] = interface.CopyAttributeContainer(container)
+        containers[lookup_key] = container.CopyAttributeContainer()
 
     def _WriteNewAttributeContainer(self, container):
         """Writes a new attribute container to the store.
@@ -117,7 +117,7 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
         lookup_key = f"{lookup_type:s}.{next_sequence_number:d}"
 
         # Make sure the fake storage preserves the state of the attribute container.
-        containers[lookup_key] = interface.CopyAttributeContainer(container)
+        containers[lookup_key] = container.CopyAttributeContainer()
         container_indexes.append(lookup_key)
 
     def Close(self):
@@ -160,7 +160,7 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
         lookup_key = f"{lookup_type:s}.{identifier.sequence_number:d}"
         attribute_container = containers.get(lookup_key)
         if attribute_container:
-            return interface.CopyAttributeContainer(attribute_container)
+            return attribute_container.CopyAttributeContainer()
 
         return None
 
@@ -188,7 +188,7 @@ class FakeAttributeContainerStore(interface.AttributeContainerStore):
         container_indexes = self._attribute_container_indexes.get(lookup_type, None)
         lookup_key = container_indexes[index]
 
-        return interface.CopyAttributeContainer(containers[lookup_key])
+        return containers[lookup_key].CopyAttributeContainer()
 
     def GetAttributeContainers(self, container_type, filter_expression=None):
         """Retrieves a specific type of attribute containers.
