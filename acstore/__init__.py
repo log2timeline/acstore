@@ -4,4 +4,4 @@ ACStore, or Attribute Container Storage, provides a stand-alone implementation t
 and write plaso storage files.
 """
 
-__version__ = "20261220"
+__version__ = "20261228"

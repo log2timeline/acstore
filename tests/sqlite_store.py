@@ -6,8 +6,10 @@ import gc
 import gzip
 import os
 import sqlite3
+import stat
 import tempfile
 import unittest
+from unittest import mock
 
 from acstore import interface
 from acstore import profilers
@@ -1202,6 +1204,9 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
                 container = test_store.GetAttributeContainerByIndex("bogus", 0)
                 self.assertIsNone(container)
 
+                # Test reading from the database instead of the write cache.
+                test_store._CommitWriteCache(attribute_container.CONTAINER_TYPE)
+
                 profiler = profilers.StorageProfiler("by_index", temp_directory)
                 profiler.Start()
                 test_store.SetStorageProfiler(profiler)
@@ -1229,6 +1234,60 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
                         attribute_container.CONTAINER_TYPE, 0
                     )
 
+            finally:
+                test_store.Close()
+
+    def testGetAttributeContainerByIndexFromWriteCache(self):
+        """Tests the GetAttributeContainerByIndex function on the write cache."""
+        container_type = test_lib.TestAttributeContainer.CONTAINER_TYPE
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "write_cache.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                # Add more attribute containers than fit in the write cache, so that
+                # some are stored in the database and others only in the write cache.
+                number_of_containers = test_store._MAXIMUM_WRITE_CACHE_SIZE + 10
+                for index in range(number_of_containers):
+                    attribute_container = test_lib.TestAttributeContainer()
+                    attribute_container.attribute = f"value{index:d}"
+                    test_store.AddAttributeContainer(attribute_container)
+
+                write_cache_size = len(test_store._write_cache[container_type])
+                self.assertGreater(write_cache_size, 1)
+                self.assertLess(write_cache_size, number_of_containers)
+
+                for index in range(number_of_containers):
+                    container = test_store.GetAttributeContainerByIndex(
+                        container_type, index
+                    )
+                    self.assertEqual(container.attribute, f"value{index:d}")
+
+                    identifier = container.GetIdentifier()
+                    self.assertEqual(identifier.sequence_number, index + 1)
+
+                container = test_store.GetAttributeContainerByIndex(
+                    container_type, number_of_containers
+                )
+                self.assertIsNone(container)
+
+                # Test that reading does not commit the write cache.
+                self.assertEqual(
+                    len(test_store._write_cache[container_type]), write_cache_size
+                )
+            finally:
+                test_store.Close()
+
+            test_store.Open(path=test_path, read_only=True)
+
+            try:
+                containers = list(test_store.GetAttributeContainers(container_type))
+                self.assertEqual(
+                    [container.attribute for container in containers],
+                    [f"value{index:d}" for index in range(number_of_containers)],
+                )
             finally:
                 test_store.Close()
 
@@ -1471,6 +1530,43 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
             try:
                 with self.assertRaises(OSError):
                     test_store.Open(path=test_path, read_only=False)
+            finally:
+                test_store.Close()
+
+    def testReadCacheCopies(self):
+        """Tests that only a writable store copies cached containers."""
+        attribute_container = test_lib.TestAttributeContainer()
+        attribute_container.attribute = "original"
+        container_type = attribute_container.CONTAINER_TYPE
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "read_cache.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                test_store.AddAttributeContainer(attribute_container)
+                self.assertEqual(len(test_store._attribute_container_cache), 0)
+
+                container = test_store.GetAttributeContainerByIndex(container_type, 0)
+                self.assertIsNot(container, attribute_container)
+                self.assertEqual(len(test_store._attribute_container_cache), 1)
+
+                container.attribute = "changed"
+                container = test_store.GetAttributeContainerByIndex(container_type, 0)
+                self.assertEqual(container.attribute, "original")
+            finally:
+                test_store.Close()
+
+            test_store.Open(path=test_path, read_only=True)
+
+            try:
+                container = test_store.GetAttributeContainerByIndex(container_type, 0)
+                self.assertEqual(container.attribute, "original")
+                self.assertIs(
+                    test_store.GetAttributeContainerByIndex(container_type, 0),
+                    container,
+                )
             finally:
                 test_store.Close()
 
@@ -1731,6 +1827,161 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
                 lines = profile_file.readlines()
 
             self.assertGreater(len(lines), 1)
+
+    def testGetExistingTableNames(self):
+        """Tests the _GetExistingTableNames function."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "tables.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                self.assertEqual(test_store._GetExistingTableNames(), {"metadata"})
+
+                container = test_lib.TestAttributeContainer()
+                test_store.AddAttributeContainer(container)
+                table_names = test_store._GetExistingTableNames()
+                self.assertIn("metadata", table_names)
+                self.assertIn("test_container", table_names)
+
+                original_cursor = test_store._cursor
+                failing_cursor = mock.Mock()
+                failing_cursor.execute.side_effect = sqlite3.OperationalError("locked")
+                test_store._cursor = failing_cursor
+                try:
+                    with self.assertRaises(OSError):
+                        test_store._GetExistingTableNames()
+                finally:
+                    test_store._cursor = original_cursor
+            finally:
+                test_store.Close()
+
+    def testWALModeAndReadOnlyDirectoryAfterClose(self):
+        """Tests WAL mode during writes and clean single-file state after Close."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "wal_lifecycle.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                journal_mode = test_store._connection.execute(
+                    "PRAGMA journal_mode"
+                ).fetchone()[0]
+                self.assertEqual(journal_mode.lower(), "wal")
+                self.assertTrue(test_store._is_wal_mode)
+
+                container = test_lib.TestAttributeContainer()
+                container.attribute = "durable_value"
+                test_store.AddAttributeContainer(container)
+            finally:
+                test_store.Close()
+
+            self.assertFalse(test_store._is_wal_mode)
+            self.assertEqual(os.listdir(temp_directory), ["wal_lifecycle.sqlite"])
+
+            # Verify the closed database opens read-only in a read-only directory.
+            os.chmod(temp_directory, stat.S_IRUSR | stat.S_IXUSR)
+            try:
+                read_only_store = sqlite_store.SQLiteAttributeContainerStore()
+                read_only_store.Open(path=test_path, read_only=True)
+                try:
+                    loaded = read_only_store.GetAttributeContainerByIndex(
+                        "test_container", 0
+                    )
+                    self.assertEqual(loaded.attribute, "durable_value")
+                finally:
+                    read_only_store.Close()
+            finally:
+                os.chmod(temp_directory, stat.S_IRWXU)
+
+    def testWALModeFallbackAndCloseWhenLocked(self):
+        """Tests WAL pragma fallbacks during Open and Close."""
+        real_connect = sqlite3.connect
+
+        class _WALInterceptConnection:
+            """Connection proxy that intercepts PRAGMA journal_mode=WAL."""
+
+            def __init__(self, connection, wal_behavior):
+                """Initializes a WAL-intercepting connection proxy."""
+                self._connection = connection
+                self._wal_behavior = wal_behavior
+
+            def execute(self, sql, *args, **kwargs):  # pylint: disable=invalid-name
+                """Executes SQL, intercepting PRAGMA journal_mode=WAL."""
+                if sql == "PRAGMA journal_mode=WAL":
+                    if isinstance(self._wal_behavior, Exception):
+                        raise self._wal_behavior
+                    cursor = mock.Mock()
+                    cursor.fetchone.return_value = self._wal_behavior
+                    return cursor
+                return self._connection.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                """Delegates attribute access to the underlying connection."""
+                return getattr(self._connection, name)
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            # When SQLite declines WAL mode (e.g. returns "delete"), Open still
+            # succeeds with _is_wal_mode False.
+            non_wal_path = os.path.join(temp_directory, "non_wal.sqlite")
+            with mock.patch.object(
+                sqlite3,
+                "connect",
+                side_effect=lambda *args, **kwargs: _WALInterceptConnection(
+                    real_connect(*args, **kwargs), ("delete",)
+                ),
+            ):
+                test_store = sqlite_store.SQLiteAttributeContainerStore()
+                test_store.Open(path=non_wal_path, read_only=False)
+                try:
+                    self.assertFalse(test_store._is_wal_mode)
+                finally:
+                    test_store.Close()
+
+            # When PRAGMA journal_mode=WAL raises OperationalError, Open falls
+            # back cleanly with _is_wal_mode False.
+            wal_error_path = os.path.join(temp_directory, "wal_error.sqlite")
+            with mock.patch.object(
+                sqlite3,
+                "connect",
+                side_effect=lambda *args, **kwargs: _WALInterceptConnection(
+                    real_connect(*args, **kwargs),
+                    sqlite3.OperationalError("wal unsupported"),
+                ),
+            ):
+                test_store = sqlite_store.SQLiteAttributeContainerStore()
+                test_store.Open(path=wal_error_path, read_only=False)
+                try:
+                    self.assertFalse(test_store._is_wal_mode)
+                finally:
+                    test_store.Close()
+
+            # When another connection holds a read transaction during Close,
+            # PRAGMA journal_mode=DELETE raises OperationalError and Close
+            # ignores it cleanly.
+            locked_path = os.path.join(temp_directory, "wal_locked.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=locked_path, read_only=False)
+            reader = None
+            try:
+                container = test_lib.TestAttributeContainer()
+                container.attribute = "locked_value"
+                test_store.AddAttributeContainer(container)
+                test_store._Flush()
+                test_store._connection.execute("PRAGMA busy_timeout=0")
+
+                reader = sqlite3.connect(locked_path)
+                reader.execute("BEGIN")
+                reader.execute("SELECT key, value FROM metadata").fetchall()
+
+                test_store.Close()
+                self.assertFalse(test_store._is_open)
+                self.assertFalse(test_store._is_wal_mode)
+            finally:
+                if reader is not None:
+                    reader.close()
+                if test_store._is_open:
+                    test_store.Close()
 
 
 if __name__ == "__main__":
