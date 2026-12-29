@@ -577,6 +577,35 @@ class SQLiteSchemaHelperWithAttributeSerializerTest(test_lib.BaseTestCase):
         data_type = test_helper.GetStorageDataType("test.Reference")
         self.assertEqual(data_type, "TEXT")
 
+        # Test with attribute serializers with an unsupported storage data type.
+        for value in (
+            "",
+            "   ",
+            0,
+            False,
+            [],
+            int,
+            "INTEGER\n",
+            "INTEGER NOT NULL",
+            "INTEGER, extra TEXT",
+            "UNIQUE",
+        ):
+
+            class _TestSQLiteInvalidAttributeSerializer(
+                _TestSQLiteReferenceAttributeSerializer
+            ):
+                """SQLite attribute serializer for testing purposes."""
+
+                STORAGE_DATA_TYPE = value
+
+            schema_helper.SchemaHelper.DeregisterDataType("test.Reference")
+            schema_helper.SchemaHelper.RegisterDataType(
+                "test.Reference", {"sqlite": _TestSQLiteInvalidAttributeSerializer()}
+            )
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(OSError, "storage data type"):
+                    test_helper.GetStorageDataType("test.Reference")
+
     def testDeserializeValue(self):
         """Tests the DeserializeValue function."""
         test_helper = sqlite_store.SQLiteSchemaHelper()
@@ -2507,7 +2536,7 @@ class SQLiteAttributeContainerStoreWithAttributeSerializerTest(test_lib.BaseTest
             test_store.Open(path=test_path, read_only=False)
 
             try:
-                for value in ("   ", int, "INTEGER, extra TEXT", "INTEGER NOT NULL"):
+                for value in ("", int, "INTEGER, extra TEXT", "UNIQUE"):
 
                     class _TestSQLiteInvalidAttributeSerializer(
                         _TestSQLiteReferenceAttributeSerializer
@@ -2519,7 +2548,9 @@ class SQLiteAttributeContainerStoreWithAttributeSerializerTest(test_lib.BaseTest
                     self._RegisterSQLiteAttributeSerializer(
                         _TestSQLiteInvalidAttributeSerializer()
                     )
-                    with self.assertRaisesRegex(OSError, "storage data type"):
+                    with self.assertRaisesRegex(
+                        OSError, "test_reference attribute: reference data type"
+                    ):
                         test_store.AddAttributeContainer(self._CreateTestContainer(1))
 
             finally:
