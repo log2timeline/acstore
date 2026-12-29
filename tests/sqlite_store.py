@@ -1533,6 +1533,74 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
             finally:
                 test_store.Close()
 
+    def testOpenOnlyCountsExistingContainerTables(self):
+        """Tests that Open only counts rows for existing container tables."""
+        attribute_container = test_lib.TestAttributeContainer()
+
+        class _TestCountingSQLiteAttributeContainerStore(
+            sqlite_store.SQLiteAttributeContainerStore
+        ):
+            """SQLite store subclass that records row-count probes."""
+
+            def __init__(self):
+                """Initializes a counting SQLite attribute container store."""
+                super().__init__()
+                self.counted_container_types = []
+
+            def _GetNumberOfAttributeContainerRows(self, container_type):
+                """Retrieves the number of attribute container rows.
+
+                Args:
+                  container_type (str): attribute container type.
+
+                Returns:
+                  int: the number of rows of a specified attribute container type.
+                """
+                self.counted_container_types.append(container_type)
+                return super()._GetNumberOfAttributeContainerRows(container_type)
+
+        containers_manager.AttributeContainersManager.RegisterAttributeContainer(
+            _TestMultiColumnContainer
+        )
+        try:
+            with tempfile.TemporaryDirectory(
+                ignore_cleanup_errors=True
+            ) as temp_directory:
+                test_path = os.path.join(temp_directory, "acstore.sqlite")
+                test_store = _TestCountingSQLiteAttributeContainerStore()
+                test_store.Open(path=test_path, read_only=False)
+                try:
+                    self.assertEqual(test_store.counted_container_types, [])
+                    test_store.AddAttributeContainer(attribute_container)
+                finally:
+                    test_store.Close()
+
+                test_store = _TestCountingSQLiteAttributeContainerStore()
+                test_store.Open(path=test_path, read_only=True)
+                try:
+                    self.assertEqual(
+                        test_store.counted_container_types,
+                        [attribute_container.CONTAINER_TYPE],
+                    )
+                    self.assertEqual(
+                        test_store.GetNumberOfAttributeContainers(
+                            attribute_container.CONTAINER_TYPE
+                        ),
+                        1,
+                    )
+                    self.assertEqual(
+                        test_store.GetNumberOfAttributeContainers(
+                            _TestMultiColumnContainer.CONTAINER_TYPE
+                        ),
+                        0,
+                    )
+                finally:
+                    test_store.Close()
+        finally:
+            containers_manager.AttributeContainersManager.DeregisterAttributeContainer(
+                _TestMultiColumnContainer
+            )
+
     def testReadCacheCopies(self):
         """Tests that only a writable store copies cached containers."""
         attribute_container = test_lib.TestAttributeContainer()
