@@ -134,6 +134,48 @@ class _TestReservedKeywordContainer(containers_interface.AttributeContainer):
         self.group = group
 
 
+class _TestAllTypesContainer(containers_interface.AttributeContainer):
+    """Attribute container exercising all built-in and custom schema types."""
+
+    CONTAINER_TYPE = "test_all_types"
+
+    SCHEMA = {
+        "flag": "bool",
+        "count": "int",
+        "label": "str",
+        "pair": "test.Pair",
+        "parent_identifier": "AttributeContainerIdentifier",
+        "timestamp": "timestamp",
+    }
+
+    def __init__(
+        self,
+        flag=None,
+        count=None,
+        label=None,
+        pair=None,
+        parent_identifier=None,
+        timestamp=None,
+    ):
+        """Initializes a test attribute container.
+
+        Args:
+          flag (Optional[bool]): boolean value.
+          count (Optional[int]): integer value.
+          label (Optional[str]): string value.
+          pair (Optional[tuple[str, str]]): custom pair value.
+          parent_identifier (Optional[AttributeContainerIdentifier]): identifier.
+          timestamp (Optional[int]): timestamp value.
+        """
+        super().__init__()
+        self.flag = flag
+        self.count = count
+        self.label = label
+        self.pair = pair
+        self.parent_identifier = parent_identifier
+        self.timestamp = timestamp
+
+
 class _TestUnsupportedTypeContainer(containers_interface.AttributeContainer):
     """Attribute container with an unsupported schema type for testing."""
 
@@ -1547,17 +1589,17 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
                 super().__init__()
                 self.counted_container_types = []
 
-            def _GetNumberOfAttributeContainerRows(self, container_type):
-                """Retrieves the number of attribute container rows.
+            def _GetMaximumRowIdentifier(self, container_type):
+                """Retrieves the maximum row identifier of an existing table.
 
                 Args:
                   container_type (str): attribute container type.
 
                 Returns:
-                  int: the number of rows of a specified attribute container type.
+                  int: maximum row identifier or 0 if the table is empty.
                 """
                 self.counted_container_types.append(container_type)
-                return super()._GetNumberOfAttributeContainerRows(container_type)
+                return super()._GetMaximumRowIdentifier(container_type)
 
         containers_manager.AttributeContainersManager.RegisterAttributeContainer(
             _TestMultiColumnContainer
@@ -1574,6 +1616,36 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
                     test_store.AddAttributeContainer(attribute_container)
                 finally:
                     test_store.Close()
+
+                # Populated AUTOINCREMENT tables are resolved from sqlite_sequence
+                # without per-table MAX(_ROWID_) queries.
+                test_store = _TestCountingSQLiteAttributeContainerStore()
+                test_store.Open(path=test_path, read_only=True)
+                try:
+                    self.assertEqual(test_store.counted_container_types, [])
+                    self.assertEqual(
+                        test_store.GetNumberOfAttributeContainers(
+                            attribute_container.CONTAINER_TYPE
+                        ),
+                        1,
+                    )
+                    self.assertEqual(
+                        test_store.GetNumberOfAttributeContainers(
+                            _TestMultiColumnContainer.CONTAINER_TYPE
+                        ),
+                        0,
+                    )
+                finally:
+                    test_store.Close()
+
+                # Existing tables absent from sqlite_sequence fall back to
+                # _GetMaximumRowIdentifier without querying absent tables.
+                connection = sqlite3.connect(test_path)
+                try:
+                    connection.execute("DELETE FROM sqlite_sequence")
+                    connection.commit()
+                finally:
+                    connection.close()
 
                 test_store = _TestCountingSQLiteAttributeContainerStore()
                 test_store.Open(path=test_path, read_only=True)
@@ -1923,6 +1995,153 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
                     test_store._cursor = original_cursor
             finally:
                 test_store.Close()
+
+    def testGetExistingTableSequenceNumbers(self):
+        """Tests the _GetExistingTableSequenceNumbers function."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_directory:
+            test_path = os.path.join(temp_directory, "sequences.sqlite")
+            test_store = sqlite_store.SQLiteAttributeContainerStore()
+            test_store.Open(path=test_path, read_only=False)
+
+            try:
+                container = test_lib.TestAttributeContainer()
+                test_store.AddAttributeContainer(container)
+                test_store._Flush()
+
+                sequence_numbers = test_store._GetExistingTableSequenceNumbers()
+                self.assertEqual(sequence_numbers.get("test_container"), 1)
+
+                original_cursor = test_store._cursor
+                failing_cursor = mock.Mock()
+                failing_cursor.execute.side_effect = sqlite3.OperationalError("locked")
+                test_store._cursor = failing_cursor
+                try:
+                    with self.assertRaises(OSError):
+                        test_store._GetExistingTableSequenceNumbers()
+                finally:
+                    test_store._cursor = original_cursor
+            finally:
+                test_store.Close()
+
+    def testCachedQueriesAndAllTypesRoundTrip(self):
+        """Tests cached parameterized queries and built-in/custom type round-trips."""
+        manager = containers_manager.AttributeContainersManager
+        schema_helper.SchemaHelper.RegisterDataType(
+            "test.Pair", {"json": test_lib.TestPairJSONAttributeSerializer()}
+        )
+        manager.RegisterAttributeContainer(_TestAllTypesContainer)
+        try:
+            with tempfile.TemporaryDirectory(
+                ignore_cleanup_errors=True
+            ) as temp_directory:
+                test_path = os.path.join(temp_directory, "all_types.sqlite")
+                test_store = sqlite_store.SQLiteAttributeContainerStore()
+                test_store.Open(path=test_path, read_only=False)
+
+                try:
+                    parent = containers_interface.AttributeContainerIdentifier(
+                        name="test_container", sequence_number=3
+                    )
+                    first = _TestAllTypesContainer(
+                        flag=True,
+                        count=42,
+                        label="alpha",
+                        pair=("a", "b"),
+                        parent_identifier=parent,
+                        timestamp=1700000000,
+                    )
+                    second = _TestAllTypesContainer(
+                        flag=False,
+                        count=None,
+                        label=None,
+                        pair=None,
+                        parent_identifier="test_container.9",
+                        timestamp=None,
+                    )
+                    test_store.AddAttributeContainer(first)
+                    test_store.AddAttributeContainer(second)
+
+                    extra = test_lib.TestAttributeContainer()
+                    extra.attribute = "multi_table_flush"
+                    test_store.AddAttributeContainer(extra)
+
+                    test_store._Flush()
+                    test_store._attribute_container_cache.clear()
+
+                    loaded_first = test_store.GetAttributeContainerByIndex(
+                        "test_all_types", 0
+                    )
+                    loaded_second = test_store.GetAttributeContainerByIndex(
+                        "test_all_types", 1
+                    )
+                    self.assertIn(
+                        "test_all_types", test_store._cached_select_row_queries
+                    )
+                    self.assertIn(
+                        "WHERE rowid = ?",
+                        test_store._cached_select_row_queries["test_all_types"],
+                    )
+
+                    self.assertIs(loaded_first.flag, True)
+                    self.assertEqual(loaded_first.count, 42)
+                    self.assertEqual(loaded_first.label, "alpha")
+                    self.assertEqual(loaded_first.pair, ("a", "b"))
+                    self.assertEqual(
+                        loaded_first.parent_identifier.CopyToString(),
+                        "test_container.3",
+                    )
+                    self.assertEqual(loaded_first.timestamp, 1700000000)
+
+                    self.assertIs(loaded_second.flag, False)
+                    self.assertIsNone(loaded_second.count)
+                    self.assertIsNone(loaded_second.label)
+                    self.assertIsNone(loaded_second.pair)
+                    self.assertEqual(
+                        loaded_second.parent_identifier.CopyToString(),
+                        "test_container.9",
+                    )
+                    self.assertIsNone(loaded_second.timestamp)
+
+                    loaded_first.flag = False
+                    loaded_first.label = "beta"
+                    test_store.UpdateAttributeContainer(loaded_first)
+                    self.assertIn("test_all_types", test_store._cached_update_queries)
+                    self.assertIn(
+                        "WHERE _identifier = ?",
+                        test_store._cached_update_queries["test_all_types"],
+                    )
+                finally:
+                    test_store.Close()
+
+                self.assertEqual(test_store._cached_select_row_queries, {})
+                self.assertEqual(test_store._cached_update_queries, {})
+                self.assertEqual(test_store._existing_tables, set())
+
+                read_only_store = sqlite_store.SQLiteAttributeContainerStore()
+                read_only_store.Open(path=test_path, read_only=True)
+                try:
+                    containers = list(
+                        read_only_store.GetAttributeContainers("test_all_types")
+                    )
+                    self.assertEqual(len(containers), 2)
+                    self.assertIs(containers[0].flag, False)
+                    self.assertEqual(containers[0].label, "beta")
+                    self.assertEqual(containers[0].pair, ("a", "b"))
+                    self.assertEqual(
+                        containers[0].parent_identifier.CopyToString(),
+                        "test_container.3",
+                    )
+                    self.assertEqual(
+                        read_only_store.GetNumberOfAttributeContainers(
+                            "test_container"
+                        ),
+                        1,
+                    )
+                finally:
+                    read_only_store.Close()
+        finally:
+            manager.DeregisterAttributeContainer(_TestAllTypesContainer)
+            schema_helper.SchemaHelper.DeregisterDataType("test.Pair")
 
     def testWALModeAndReadOnlyDirectoryAfterClose(self):
         """Tests WAL mode during writes and clean single-file state after Close."""
