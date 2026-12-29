@@ -345,14 +345,20 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
 
     _MAXIMUM_WRITE_CACHE_SIZE = 50
 
+    _PASSTHROUGH_DATA_TYPES = frozenset(("int", "str", "timestamp"))
+
     def __init__(self):
         """Initializes a SQLite attribute container store."""
         super().__init__()
         self._ast_to_sql_helper = PythonAST2SQLHelper()
         self._cached_schemas = {}
+        self._cached_select_row_queries = {}
+        self._cached_update_queries = {}
         self._connection = None
         self._cursor = None
+        self._existing_tables = set()
         self._is_open = False
+        self._is_wal_mode = False
         self._loaded_container_types = set()
         self._read_only = True
         self._schema_helper = SQLiteSchemaHelper()
@@ -478,19 +484,30 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
             column_types = [(name, schema[name]) for name in column_names]
 
         container = self._containers_manager.CreateAttributeContainer(container_type)
+        identifier_class = containers_interface.AttributeContainerIdentifier
+        passthrough_types = self._PASSTHROUGH_DATA_TYPES
 
         for column_index, (name, data_type) in enumerate(column_types):
             row_value = row[first_column_index + column_index]
             if row_value is not None:
-                try:
-                    attribute_value = self._schema_helper.DeserializeValue(
-                        data_type, row_value
-                    )
-                except OSError as exception:
-                    raise OSError(
-                        f"Unsupported attribute container type: {container_type:s} "
-                        f"attribute: {name:s} data type: {data_type:s}"
-                    ) from exception
+                if data_type in passthrough_types:
+                    attribute_value = row_value
+                elif data_type == "bool":
+                    attribute_value = bool(row_value)
+                elif data_type == "AttributeContainerIdentifier":
+                    identifier = identifier_class()
+                    identifier.CopyFromString(row_value)
+                    attribute_value = identifier
+                else:
+                    try:
+                        attribute_value = self._schema_helper.DeserializeValue(
+                            data_type, row_value
+                        )
+                    except OSError as exception:
+                        raise OSError(
+                            f"Unsupported attribute container type: {container_type:s} "
+                            f"attribute: {name:s} data type: {data_type:s}"
+                        ) from exception
 
                 setattr(container, name, attribute_value)
 
@@ -533,6 +550,8 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
             raise OSError("Unable to query attribute container store") from exception
 
+        self._existing_tables.add(container_type.lower())
+
     def _EnsureContainerTypeLoaded(self, container_type):
         """Ensures the sequence number for a container type is initialized.
 
@@ -561,19 +580,21 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         """
         for container_type, write_cache in self._write_cache.items():
             if len(write_cache) > 1:
-                self._FlushWriteCache(container_type, write_cache)
+                self._FlushWriteCache(container_type, write_cache, commit=False)
 
         self._write_cache = {}
 
         # We need to run commit or not all data is stored in the database.
         self._connection.commit()
 
-    def _FlushWriteCache(self, container_type, write_cache):
+    def _FlushWriteCache(self, container_type, write_cache, commit=True):
         """Flushes attribute container values cached for writing.
 
         Args:
           container_type (str): attribute container type.
           write_cache (list[tuple[str]]): cached attribute container values.
+          commit (Optional[bool]): True if the transaction should be committed
+              immediately after inserting the batch.
 
         Raises:
           OSError: when there is an error querying the attribute container store.
@@ -600,7 +621,8 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         try:
             values = list(itertools.chain(*rows))
             self._cursor.execute(query, values)
-            self._connection.commit()
+            if commit:
+                self._connection.commit()
 
         except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
             raise OSError("Unable to query attribute container store") from exception
@@ -745,6 +767,71 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
 
         return cached_schema
 
+    def _GetExistingTableNames(self):
+        """Retrieves the lower-case names of existing tables.
+
+        Returns:
+          set[str]: lower-case table names.
+
+        Raises:
+          OSError: when there is an error querying the attribute container store.
+        """
+        try:
+            self._cursor.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+            raise OSError("Unable to query attribute container store") from exception
+
+        return {row[0].lower() for row in self._cursor.fetchall() if row and row[0]}
+
+    def _GetExistingTableSequenceNumbers(self):
+        """Retrieves sequence numbers of existing tables from sqlite_sequence.
+
+        Returns:
+          dict[str, int]: sequence numbers per lower-case table name.
+
+        Raises:
+          OSError: when there is an error querying the attribute container store.
+        """
+        try:
+            self._cursor.execute("SELECT name, seq FROM sqlite_sequence")
+        except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+            raise OSError("Unable to query attribute container store") from exception
+
+        return {
+            row[0].lower(): row[1] or 0
+            for row in self._cursor.fetchall()
+            if row and row[0]
+        }
+
+    def _GetMaximumRowIdentifier(self, container_type):
+        """Retrieves the maximum row identifier of an existing table.
+
+        Args:
+          container_type (str): attribute container type.
+
+        Returns:
+          int: maximum row identifier or 0 if the table is empty.
+
+        Raises:
+          OSError: when there is an error querying the attribute container store.
+        """
+        # Note that this is SQLite specific, and will give inaccurate results if
+        # there are DELETE commands run on the table. acstore does not run any
+        # DELETE commands.
+        quoted_table_name = self._QuoteIdentifier(container_type)
+        query = f"SELECT MAX(_ROWID_) FROM {quoted_table_name:s} LIMIT 1"
+
+        try:
+            self._cursor.execute(query)
+        except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+            raise OSError("Unable to query attribute container store") from exception
+
+        row = self._cursor.fetchone()
+        if not row:
+            return 0
+
+        return row[0] or 0
+
     def _GetNumberOfAttributeContainerRows(self, container_type):
         """Retrieves the number of attribute container rows.
 
@@ -762,22 +849,32 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         if not self._HasTable(container_type):
             return 0
 
-        # Note that this is SQLite specific, and will give inaccurate results if
-        # there are DELETE commands run on the table. acstore does not run any
-        # DELETE commands.
-        quoted_table_name = self._QuoteIdentifier(container_type)
-        query = f"SELECT MAX(_ROWID_) FROM {quoted_table_name:s} LIMIT 1"
+        return self._GetMaximumRowIdentifier(container_type)
 
-        try:
-            self._cursor.execute(query)
-        except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
-            raise OSError("Unable to query attribute container store") from exception
+    def _GetRowFromWriteCache(self, container_type, index):
+        """Retrieves the values of an attribute container that was not yet stored.
 
-        row = self._cursor.fetchone()
-        if not row:
-            return 0
+        Args:
+          container_type (str): attribute container type.
+          index (int): attribute container index.
 
-        return row[0] or 0
+        Returns:
+          list[object]: serialized values for each of the columns or None if
+              the attribute container is not in the write cache.
+        """
+        lookup_type = container_type.lower()
+        # Note that the first item in the write cache contains the column names.
+        write_cache = self._write_cache.get(lookup_type)
+        if not write_cache:
+            return None
+
+        number_of_rows = len(write_cache) - 1
+        number_of_containers = self._attribute_container_sequence_numbers[lookup_type]
+        row_index = index - (number_of_containers - number_of_rows)
+        if 0 <= row_index < number_of_rows:
+            return write_cache[row_index + 1]
+
+        return None
 
     @classmethod
     def _GetSQLiteURI(cls, path, read_only=False):
@@ -898,6 +995,104 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
 
         return {row[0]: row[1] for row in self._cursor.fetchall()}
 
+    def _ReadRow(self, container_type, row_number):
+        """Reads the values of an attribute container from the database.
+
+        Args:
+          container_type (str): attribute container type.
+          row_number (int): number of the row.
+
+        Returns:
+          tuple[object, ...]: values for each of the columns or None if not
+              available.
+
+        Raises:
+          OSError: when there is an error querying the attribute container store
+              or if an unsupported attribute container is provided.
+        """
+        lookup_type = container_type.lower()
+        query = self._cached_select_row_queries.get(lookup_type)
+        if query is None:
+            column_names, _ = self._GetCachedSchemaColumns(container_type)
+
+            quoted_table_name = self._QuoteIdentifier(container_type)
+            quoted_column_names = [self._QuoteIdentifier(name) for name in column_names]
+            column_names_string = ", ".join(quoted_column_names)
+
+            query = (
+                f"SELECT {column_names_string:s} FROM {quoted_table_name:s} "
+                "WHERE rowid = ?"
+            )
+            self._cached_select_row_queries[lookup_type] = query
+
+        try:
+            self._cursor.execute(query, (row_number,))
+        except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
+            raise OSError("Unable to query attribute container store") from exception
+
+        if self._storage_profiler:
+            self._storage_profiler.StartTiming("get_container_by_index")
+
+        try:
+            row = self._cursor.fetchone()
+
+        finally:
+            if self._storage_profiler:
+                self._storage_profiler.StopTiming("get_container_by_index")
+
+        if self._storage_profiler:
+            self._storage_profiler.Sample(
+                "get_container_by_index", "read", container_type, 0, 0
+            )
+
+        return row
+
+    def _SerializeAttributeContainerValues(self, container, column_types):
+        """Serializes the attribute values of a container for storage.
+
+        Args:
+          container (AttributeContainer): attribute container.
+          column_types (list[tuple[str, str]]): column name and data type pairs.
+
+        Returns:
+          list[object]: serialized values for each of the columns.
+
+        Raises:
+          OSError: if an attribute data type is not supported.
+        """
+        identifier_class = containers_interface.AttributeContainerIdentifier
+        passthrough_types = self._PASSTHROUGH_DATA_TYPES
+        row_values = []
+
+        for name, data_type in column_types:
+            attribute_value = getattr(container, name, None)
+            if data_type in passthrough_types:
+                row_values.append(attribute_value)
+            elif data_type == "bool":
+                row_values.append(
+                    None if attribute_value is None else int(attribute_value)
+                )
+            elif data_type == "AttributeContainerIdentifier":
+                if isinstance(attribute_value, identifier_class):
+                    row_values.append(attribute_value.CopyToString())
+                else:
+                    row_values.append(attribute_value)
+            else:
+                try:
+                    row_value = self._schema_helper.SerializeValue(
+                        data_type, attribute_value
+                    )
+                except OSError as exception:
+                    raise OSError(
+                        f"Unsupported attribute container type: "
+                        f"{container.CONTAINER_TYPE:s} attribute: {name:s} "
+                        f"data type: {data_type:s}"
+                    ) from exception
+
+                row_values.append(row_value)
+
+        return row_values
+
     def _UpdateStorageMetadataFormatVersion(self):
         """Updates the storage metadata format version.
 
@@ -943,34 +1138,25 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
                 f"identifier: {identifier!s}"
             )
 
-        _, column_types = self._GetCachedSchemaColumns(container.CONTAINER_TYPE)
-
-        column_assignments = []
-        row_values = []
-        for name, data_type in column_types:
-            attribute_value = getattr(container, name, None)
-            try:
-                row_value = self._schema_helper.SerializeValue(
-                    data_type, attribute_value
-                )
-            except OSError as exception:
-                raise OSError(
-                    f"Unsupported attribute container type: "
-                    f"{container.CONTAINER_TYPE:s} attribute: {name:s} data type: "
-                    f"{data_type:s}"
-                ) from exception
-
-            quoted_name = self._QuoteIdentifier(name)
-            column_assignments.append(f"{quoted_name:s} = ?")
-            row_values.append(row_value)
-
-        quoted_table_name = self._QuoteIdentifier(container.CONTAINER_TYPE)
-        column_assignments_string = ", ".join(column_assignments)
-
-        query = (
-            f"UPDATE {quoted_table_name:s} SET {column_assignments_string:s} "
-            f"WHERE _identifier = {identifier.sequence_number:d}"
+        column_names, column_types = self._GetCachedSchemaColumns(
+            container.CONTAINER_TYPE
         )
+        row_values = self._SerializeAttributeContainerValues(container, column_types)
+        row_values.append(identifier.sequence_number)
+
+        lookup_type = container.CONTAINER_TYPE.lower()
+        query = self._cached_update_queries.get(lookup_type)
+        if query is None:
+            quoted_table_name = self._QuoteIdentifier(container.CONTAINER_TYPE)
+            column_assignments = [
+                f"{self._QuoteIdentifier(name):s} = ?" for name in column_names
+            ]
+            column_assignments_string = ", ".join(column_assignments)
+            query = (
+                f"UPDATE {quoted_table_name:s} SET {column_assignments_string:s} "
+                "WHERE _identifier = ?"
+            )
+            self._cached_update_queries[lookup_type] = query
 
         if self._storage_profiler:
             self._storage_profiler.StartTiming("write_existing")
@@ -1043,31 +1229,15 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         column_names, column_types = self._GetCachedSchemaColumns(
             container.CONTAINER_TYPE
         )
-
-        row_values = []
-        for name, data_type in column_types:
-            attribute_value = getattr(container, name, None)
-            try:
-                row_value = self._schema_helper.SerializeValue(
-                    data_type, attribute_value
-                )
-            except OSError as exception:
-                raise OSError(
-                    f"Unsupported attribute container type: "
-                    f"{container.CONTAINER_TYPE:s} attribute: {name:s} data type: "
-                    f"{data_type:s}"
-                ) from exception
-
-            row_values.append(row_value)
+        row_values = self._SerializeAttributeContainerValues(container, column_types)
 
         self._EnsureContainerTypeLoaded(container.CONTAINER_TYPE)
 
+        lookup_type = container.CONTAINER_TYPE.lower()
         current_sequence_number = self._attribute_container_sequence_numbers[
-            container.CONTAINER_TYPE.lower()
+            lookup_type
         ]
-        if current_sequence_number == 0 and not self._HasTable(
-            container.CONTAINER_TYPE
-        ):
+        if current_sequence_number == 0 and lookup_type not in self._existing_tables:
             self._CreateAttributeContainerTable(container.CONTAINER_TYPE)
 
         self._CacheAttributeContainerForWrite(
@@ -1081,9 +1251,9 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         identifier = containers_interface.AttributeContainerIdentifier(
             name=container.CONTAINER_TYPE, sequence_number=next_sequence_number
         )
+        # Note that the container is not added to the read cache, since that requires a
+        # copy and most containers are not read by the store that wrote them.
         container.SetIdentifier(identifier)
-
-        self._CacheAttributeContainerByIndex(container, next_sequence_number - 1)
 
     @classmethod
     def CheckSupportedFormat(cls, path):
@@ -1143,6 +1313,14 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         try:
             if self._connection:
                 self._Flush()
+                if not self._read_only and self._is_wal_mode:
+                    try:
+                        # Checkpoint the WAL and switch back to DELETE mode so
+                        # the closed store is a single self-contained file that
+                        # can be opened read-only even on read-only media.
+                        self._connection.execute("PRAGMA journal_mode=DELETE")
+                    except sqlite3.OperationalError:
+                        pass
 
         finally:
             if self._connection:
@@ -1151,11 +1329,16 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
                 self._cursor = None
 
             self._cached_schemas.clear()
+            self._cached_select_row_queries.clear()
+            self._cached_update_queries.clear()
+            self._existing_tables.clear()
             self._loaded_container_types.clear()
             self._write_cache = {}
             self._attribute_container_cache.clear()
             self._attribute_container_sequence_numbers.clear()
+            self._copy_cached_containers = True
             self._is_open = False
+            self._is_wal_mode = False
 
     def GetAttributeContainerByIdentifier(self, container_type, identifier):
         """Retrieves a specific type of container with a specific identifier.
@@ -1205,53 +1388,27 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         if container:
             return container
 
-        self._CommitWriteCache(container_type)
         self._EnsureContainerTypeLoaded(container_type)
 
         if not self._attribute_container_sequence_numbers[container_type.lower()]:
             return None
 
-        column_names, column_types = self._GetCachedSchemaColumns(container_type)
-
-        quoted_table_name = self._QuoteIdentifier(container_type)
-        quoted_column_names = [self._QuoteIdentifier(name) for name in column_names]
-        column_names_string = ", ".join(quoted_column_names)
-        row_number = index + 1
-
-        query = (
-            f"SELECT {column_names_string:s} FROM {quoted_table_name:s} WHERE "
-            f"rowid = {row_number:d}"
-        )
-
-        try:
-            self._cursor.execute(query)
-        except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
-            raise OSError("Unable to query attribute container store") from exception
-
-        if self._storage_profiler:
-            self._storage_profiler.StartTiming("get_container_by_index")
-
-        try:
-            row = self._cursor.fetchone()
-
-        finally:
-            if self._storage_profiler:
-                self._storage_profiler.StopTiming("get_container_by_index")
-
-        if self._storage_profiler:
-            self._storage_profiler.Sample(
-                "get_container_by_index", "read", container_type, 0, 0
-            )
-
-        if not row:
+        # Note that the write cache is not committed, since a commit for every attribute
+        # container that is read after it was written has a significant impact on the
+        # performance.
+        row = self._GetRowFromWriteCache(container_type, index)
+        if row is None:
+            row = self._ReadRow(container_type, index + 1)
+        if row is None:
             return None
 
+        column_names, column_types = self._GetCachedSchemaColumns(container_type)
         container = self._CreateAttributeContainerFromRow(
             container_type, column_names, row, 0, column_types=column_types
         )
 
         identifier = containers_interface.AttributeContainerIdentifier(
-            name=container_type, sequence_number=row_number
+            name=container_type, sequence_number=index + 1
         )
         container.SetIdentifier(identifier)
 
@@ -1360,8 +1517,17 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
 
         try:
             if not read_only:
+                # Use WAL journal mode with synchronous=NORMAL so writes remain
+                # crash-safe without forcing an fsync on every commit.
                 try:
-                    # Balance durability against bulk insert throughput.
+                    journal_cursor = connection.execute("PRAGMA journal_mode=WAL")
+                    journal_row = journal_cursor.fetchone()
+                    if journal_row and str(journal_row[0]).lower() == "wal":
+                        self._is_wal_mode = True
+                except (sqlite3.InterfaceError, sqlite3.OperationalError):
+                    pass
+
+                try:
                     connection.execute("PRAGMA synchronous=NORMAL")
 
                 except (sqlite3.InterfaceError, sqlite3.OperationalError) as exception:
@@ -1373,11 +1539,20 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
             self._cursor = connection.cursor()
             self._read_only = read_only
 
+            # Copying cached attribute containers has a significant impact on the
+            # performance and changes cannot be written to a read-only store.
+            self._copy_cached_containers = not read_only
+
+            is_new_store = False
             if read_only:
                 self._ReadAndCheckStorageMetadata(check_readable_only=True)
+                existing_tables = self._GetExistingTableNames()
             else:
-                if not self._HasTable("metadata"):
+                existing_tables = self._GetExistingTableNames()
+                if "metadata" not in existing_tables:
                     self._WriteMetadata()
+                    existing_tables.add("metadata")
+                    is_new_store = True
                 else:
                     self._ReadAndCheckStorageMetadata()
 
@@ -1387,16 +1562,28 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
 
                 self._connection.commit()
 
+            self._existing_tables = existing_tables
+
+            if not is_new_store and "sqlite_sequence" in existing_tables:
+                table_sequence_numbers = self._GetExistingTableSequenceNumbers()
+            else:
+                table_sequence_numbers = {}
+
             # Initialize next_sequence_number based on the file contents so that
             # AttributeContainerIdentifier points to the correct attribute container.
             for container_type in self._containers_manager.GetContainerTypes():
-                next_sequence_number = self._GetNumberOfAttributeContainerRows(
-                    container_type
-                )
+                lookup_type = container_type.lower()
+                if lookup_type in table_sequence_numbers:
+                    next_sequence_number = table_sequence_numbers[lookup_type]
+                elif lookup_type in existing_tables:
+                    next_sequence_number = self._GetMaximumRowIdentifier(container_type)
+                else:
+                    next_sequence_number = 0
+
                 self._SetAttributeContainerNextSequenceNumber(
                     container_type, next_sequence_number
                 )
-                self._loaded_container_types.add(container_type.lower())
+                self._loaded_container_types.add(lookup_type)
 
             self._is_open = True
 
@@ -1405,5 +1592,8 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
                 connection.close()
                 self._connection = None
                 self._cursor = None
+                self._copy_cached_containers = True
+                self._existing_tables.clear()
+                self._is_wal_mode = False
                 self._loaded_container_types.clear()
                 self._read_only = True
