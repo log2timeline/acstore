@@ -1,6 +1,7 @@
 """SQLite-based attribute container store."""
 
 import ast
+import contextlib
 import itertools
 import json
 import os
@@ -361,6 +362,8 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
 
     _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+    _IDENTIFIER_STRING_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)[.]([1-9][0-9]*)\Z")
+
     _INSERT_METADATA_VALUE_QUERY = "INSERT INTO metadata (key, value) VALUES (?, ?)"
 
     _MAXIMUM_WRITE_CACHE_SIZE = 50
@@ -472,6 +475,76 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
         if len(write_cache) > 1:
             self._FlushWriteCache(container_type, write_cache)
             del self._write_cache[lookup_type]
+
+    def _CopyAttributeContainerRows(
+        self, source_cursor, container_type, counts_and_offsets
+    ):
+        """Copies the rows of a specific type of attribute containers.
+
+        Args:
+          source_cursor (sqlite3.Cursor): cursor of the store to copy from.
+          container_type (str): attribute container type.
+          counts_and_offsets (dict[str, tuple[int, int]]): number of attribute
+              containers that are copied and the offset of their new sequence
+              numbers, per lower-case attribute container type.
+
+        Raises:
+          OSError: when there is an error querying an attribute container store, if
+              the schemas differ, if a value cannot be mapped or if the number of
+              copied rows does not match.
+        """
+        number_of_rows, offset = counts_and_offsets[container_type.lower()]
+
+        if not self._HasTable(container_type):
+            self._CreateAttributeContainerTable(container_type)
+
+        column_names, column_types = self._GetCachedSchemaColumns(container_type)
+        table_columns = self._GetTableColumns(self._cursor, container_type)
+        source_table_columns = self._GetTableColumns(source_cursor, container_type)
+        if source_table_columns != table_columns or set(table_columns) != {
+            "_identifier",
+            *column_names,
+        }:
+            raise OSError(
+                f"Unable to copy attribute containers: {container_type:s} with "
+                f"different schema"
+            )
+
+        # Only the values that can contain an identifier need to be mapped.
+        mapped_columns = [
+            (column_index, data_type)
+            for column_index, (_, data_type) in enumerate(column_types, start=1)
+            if data_type == "AttributeContainerIdentifier"
+            or not schema_helper.SchemaHelper.HasDataType(data_type)
+        ]
+
+        quoted_table_name = self._QuoteIdentifier(container_type)
+        quoted_column_names = [self._QuoteIdentifier(name) for name in column_names]
+        column_names_string = ", ".join(["_identifier"] + quoted_column_names)
+        values_string = ", ".join(["?"] * (len(column_names) + 1))
+
+        source_cursor.execute(
+            f"SELECT {column_names_string:s} FROM {quoted_table_name:s} "
+            f"ORDER BY _identifier"
+        )
+        # Note that the rows are generated to prevent reading all of them in memory.
+        self._cursor.executemany(
+            f"INSERT INTO {quoted_table_name:s} ({column_names_string:s}) "
+            f"VALUES ({values_string:s})",
+            self._GetMappedRows(
+                source_cursor,
+                container_type,
+                offset,
+                mapped_columns,
+                counts_and_offsets,
+            ),
+        )
+        if self._cursor.rowcount != number_of_rows:
+            raise OSError(
+                f"Mismatch in number of copied attribute containers: "
+                f"{container_type:s}, expected: {number_of_rows:d}, copied: "
+                f"{self._cursor.rowcount:d}"
+            )
 
     def _CreateAttributeContainerFromRow(
         self,
@@ -821,6 +894,112 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
             if row and row[0]
         }
 
+    def _GetMappedIdentifier(self, identifier_string, counts_and_offsets):
+        """Retrieves the new identifier of an attribute container that is copied.
+
+        Args:
+          identifier_string (str): identifier in the store that is copied from.
+          counts_and_offsets (dict[str, tuple[int, int]]): number of attribute
+              containers that are copied and the offset of their new sequence
+              numbers, per lower-case attribute container type.
+
+        Returns:
+          str: identifier in this store.
+
+        Raises:
+          OSError: if the identifier does not refer to an attribute container that is
+              copied.
+        """
+        match = None
+        if isinstance(identifier_string, str):
+            match = self._IDENTIFIER_STRING_RE.match(identifier_string)
+
+        if match:
+            name = match.group(1)
+            sequence_number = int(match.group(2), 10)
+
+            number_of_containers, offset = counts_and_offsets.get(name.lower(), (0, 0))
+            if sequence_number <= number_of_containers:
+                return f"{name:s}.{sequence_number + offset:d}"
+
+        raise OSError(
+            f"Unable to map identifier: {identifier_string!s} to a copied attribute "
+            f"container"
+        )
+
+    def _GetMappedRows(
+        self,
+        source_cursor,
+        container_type,
+        offset,
+        mapped_columns,
+        counts_and_offsets,
+    ):
+        """Retrieves rows with the identifiers of this store.
+
+        Args:
+          source_cursor (sqlite3.Cursor): cursor with the rows to copy, where the first
+              value is the sequence number.
+          container_type (str): attribute container type.
+          offset (int): offset of the new sequence numbers.
+          mapped_columns (list[tuple[int, str]]): index and data type of the columns
+              that can contain an identifier.
+          counts_and_offsets (dict[str, tuple[int, int]]): number of attribute
+              containers that are copied and the offset of their new sequence
+              numbers, per lower-case attribute container type.
+
+        Yields:
+          list[object]: serialized values, where the first value is the sequence
+              number.
+
+        Raises:
+          OSError: if a value cannot be mapped.
+        """
+        for row in source_cursor:
+            values = list(row)
+            values[0] += offset
+            for column_index, data_type in mapped_columns:
+                if values[column_index] is not None:
+                    values[column_index] = self._GetMappedValue(
+                        container_type,
+                        data_type,
+                        values[column_index],
+                        counts_and_offsets,
+                    )
+
+            yield values
+
+    def _GetMappedValue(self, container_type, data_type, value, counts_and_offsets):
+        """Retrieves a serialized value with the identifiers of this store.
+
+        This method is only called for values of the data type
+        AttributeContainerIdentifier and of data types that the schema helper does not
+        support. Values of other data types are assumed to not contain identifiers. A
+        store that serializes attribute containers in another way needs to override this
+        method to be able to copy them.
+
+        Args:
+          container_type (str): attribute container type.
+          data_type (str): schema data type.
+          value (object): serialized value in the store that is copied from.
+          counts_and_offsets (dict[str, tuple[int, int]]): number of attribute
+              containers that are copied and the offset of their new sequence
+              numbers, per lower-case attribute container type.
+
+        Returns:
+          object: serialized value in this store.
+
+        Raises:
+          OSError: if the value cannot be mapped.
+        """
+        if data_type != "AttributeContainerIdentifier":
+            raise OSError(
+                f"Unable to copy attribute containers: {container_type:s} with "
+                f"unsupported data type: {data_type:s}"
+            )
+
+        return self._GetMappedIdentifier(value, counts_and_offsets)
+
     def _GetMaximumRowIdentifier(self, container_type):
         """Retrieves the maximum row identifier of an existing table.
 
@@ -917,6 +1096,20 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
 
         return path_uri
 
+    def _GetTableColumns(self, cursor, table_name):
+        """Retrieves the columns of a table.
+
+        Args:
+          cursor (sqlite3.Cursor): cursor of the store that contains the table.
+          table_name (str): name of the table.
+
+        Returns:
+          dict[str, str]: SQLite data type per column name.
+        """
+        quoted_table_name = self._QuoteIdentifier(table_name)
+        cursor.execute(f"PRAGMA table_info({quoted_table_name:s})")
+        return {row[1]: row[2] for row in cursor.fetchall()}
+
     def _HasTable(self, table_name):
         """Determines if a specific table exists.
 
@@ -935,6 +1128,40 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
             raise OSError("Unable to query attribute container store") from exception
 
         return bool(self._cursor.fetchone())
+
+    def _PrepareCopy(self, container_type):
+        """Prepares the store to copy a specific type of attribute containers from.
+
+        Args:
+          container_type (str): attribute container type.
+
+        Returns:
+          int: number of attribute containers to copy.
+
+        Raises:
+          OSError: when there is an error querying the attribute container store or
+              if the sequence numbers do not match the rows.
+        """
+        self._CommitWriteCache(container_type)
+
+        number_of_rows, first_row, last_row = 0, None, None
+        if self._HasTable(container_type):
+            quoted_table_name = self._QuoteIdentifier(container_type)
+            self._cursor.execute(
+                f"SELECT COUNT(*), MIN(_identifier), MAX(_identifier) "
+                f"FROM {quoted_table_name:s}"
+            )
+            number_of_rows, first_row, last_row = self._cursor.fetchone()
+
+        if number_of_rows != self.GetNumberOfAttributeContainers(container_type) or (
+            number_of_rows and (first_row, last_row) != (1, number_of_rows)
+        ):
+            raise OSError(
+                f"Unable to copy attribute containers: {container_type:s} with "
+                f"missing rows"
+            )
+
+        return number_of_rows
 
     @classmethod
     def _QuoteIdentifier(cls, identifier):
@@ -1357,6 +1584,99 @@ class SQLiteAttributeContainerStore(interface.AttributeContainerStoreWithReadCac
             self._copy_cached_containers = True
             self._is_open = False
             self._is_wal_mode = False
+
+    def CopyAttributeContainers(self, source_store, container_types):
+        """Copies all attribute containers of specific types from another store.
+
+        The attribute containers are copied without deserializing them. They are added
+        after the existing attribute containers, in the same order, and values of the
+        data type AttributeContainerIdentifier are replaced. Therefore the types of
+        attribute containers that are referred to must be copied by the same call.
+
+        Identifiers inside values of other data types that are registered with the
+        schema helper are copied unchanged. Attribute containers with such values must
+        not be copied with this method.
+
+        Either all or none of the attribute containers are copied. If an error is raised
+        this store contains the same attribute containers as before the call.
+
+        Args:
+          source_store (SQLiteAttributeContainerStore): store to copy from.
+          container_types (list[str]): attribute container types, in any order.
+
+        Raises:
+          OSError: when a store is closed or cannot be queried, if this store is
+              read-only, if the format or schema of the stores differ, if an attribute
+              container refers to one that is not copied or if a value cannot be mapped.
+        """
+        self._RaiseIfNotWritable()
+
+        if source_store is self or not isinstance(
+            source_store, SQLiteAttributeContainerStore
+        ):
+            raise OSError("Unsupported attribute container store to copy from.")
+
+        # The source store is of the same class.
+        # pylint: disable=protected-access
+        source_store._RaiseIfNotReadable()
+
+        if source_store._ReadMetadata() != self._ReadMetadata():
+            raise OSError("Unable to copy from store with different format.")
+
+        # Prevent copying attribute containers of the same type more than once.
+        container_types = {name.lower(): name for name in container_types}
+
+        existing_tables = set(self._existing_tables)
+        is_committed = False
+
+        if self._storage_profiler:
+            self._storage_profiler.StartTiming("copy_containers")
+
+        try:
+            counts_and_offsets = {}
+            for lookup_type, container_type in container_types.items():
+                self._GetCachedSchemaColumns(container_type)
+                self._CommitWriteCache(container_type)
+                self._EnsureContainerTypeLoaded(container_type)
+
+                counts_and_offsets[lookup_type] = (
+                    source_store._PrepareCopy(container_type),
+                    self._attribute_container_sequence_numbers[lookup_type],
+                )
+
+            # Creating a table does not start a transaction.
+            self._connection.commit()
+            self._cursor.execute("BEGIN IMMEDIATE")
+
+            with contextlib.closing(source_store._connection.cursor()) as source_cursor:
+                for lookup_type, container_type in container_types.items():
+                    if counts_and_offsets[lookup_type][0]:
+                        self._CopyAttributeContainerRows(
+                            source_cursor, container_type, counts_and_offsets
+                        )
+
+            self._connection.commit()
+            is_committed = True
+
+        except sqlite3.Error as exception:
+            raise OSError("Unable to copy attribute containers") from exception
+
+        finally:
+            if not is_committed:
+                self._connection.rollback()
+                self._existing_tables = existing_tables
+
+            if self._storage_profiler:
+                self._storage_profiler.StopTiming("copy_containers")
+
+        for lookup_type, (number_of_rows, offset) in counts_and_offsets.items():
+            self._SetAttributeContainerNextSequenceNumber(
+                lookup_type, offset + number_of_rows
+            )
+            if self._storage_profiler:
+                self._storage_profiler.Sample(
+                    "copy_containers", "write", container_types[lookup_type], 0, 0
+                )
 
     def GetAttributeContainerByIdentifier(self, container_type, identifier):
         """Retrieves a specific type of container with a specific identifier.

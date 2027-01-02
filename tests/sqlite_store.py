@@ -9,6 +9,7 @@ import os
 import sqlite3
 import stat
 import tempfile
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -188,6 +189,71 @@ class _TestUnsupportedTypeContainer(containers_interface.AttributeContainer):
         """Initializes a test attribute container."""
         super().__init__()
         self.bad_attribute = "value"
+
+
+class _TestReferenceContainer(containers_interface.AttributeContainer):
+    """Attribute container that refers to another one for testing copying."""
+
+    CONTAINER_TYPE = "test_reference"
+
+    SCHEMA = {"attribute": "str", "parent_identifier": "AttributeContainerIdentifier"}
+
+    def __init__(self, attribute=None, parent_identifier=None):
+        """Initializes a test attribute container.
+
+        Args:
+          attribute (Optional[str]): attribute value.
+          parent_identifier (Optional[AttributeContainerIdentifier]): identifier.
+        """
+        super().__init__()
+        self.attribute = attribute
+        self.parent_identifier = parent_identifier
+
+
+class _TestSQLiteAttributeContainerStoreLosesRow(
+    sqlite_store.SQLiteAttributeContainerStore
+):
+    """Test class that loses a row when attribute containers are copied."""
+
+    def _GetMappedRows(self, *arguments):
+        """Retrieves rows with the identifiers of this store.
+
+        Args:
+          arguments (tuple[object, ...]): arguments of the overridden method.
+
+        Yields:
+          list[object]: serialized values, except for those of the first row.
+        """
+        generator = super()._GetMappedRows(*arguments)
+        next(generator, None)
+        yield from generator
+
+
+class _TestSQLiteAttributeContainerStoreMapsValues(
+    sqlite_store.SQLiteAttributeContainerStore
+):
+    """Test class that maps identifiers in values of an unsupported data type."""
+
+    def _GetMappedValue(self, container_type, data_type, value, counts_and_offsets):
+        """Retrieves a serialized value with the identifiers of this store.
+
+        Args:
+          container_type (str): attribute container type.
+          data_type (str): schema data type.
+          value (object): serialized value in the store that is copied from.
+          counts_and_offsets (dict[str, tuple[int, int]]): number and offset of
+              the attribute containers that are copied.
+
+        Returns:
+          object: serialized value in this store.
+        """
+        if data_type == "unsupported.Type":
+            identifier = self._GetMappedIdentifier(value[1:-1], counts_and_offsets)
+            return f"<{identifier:s}>"
+
+        return super()._GetMappedValue(
+            container_type, data_type, value, counts_and_offsets
+        )
 
 
 class _TestSQLiteAttributeContainerStoreV20220716(
@@ -2456,6 +2522,678 @@ class SQLiteAttributeContainerStoreTest(test_lib.BaseTestCase):
                     reader.close()
                 if test_store._is_open:
                     test_store.Close()
+
+
+class SQLiteAttributeContainerStoreCopyTest(test_lib.BaseTestCase):
+    """Tests for copying attribute containers between SQLite-based stores."""
+
+    # pylint: disable=protected-access
+
+    _CONTAINER_CLASSES = (
+        _TestReferenceContainer,
+        _TestUnsupportedTypeContainer,
+        test_lib.TestAttributeContainer,
+    )
+
+    _CONTAINER_TYPES = ["test_reference", "test_container"]
+
+    def setUp(self):
+        """Sets up the needed objects used throughout the test."""
+        for container_class in self._CONTAINER_CLASSES:
+            containers_manager.AttributeContainersManager.RegisterAttributeContainer(
+                container_class
+            )
+
+        # pylint: disable=consider-using-with
+        self._temp_directory = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self._source_path = os.path.join(self._temp_directory.name, "source.sqlite")
+        self._target_path = os.path.join(self._temp_directory.name, "target.sqlite")
+
+    def tearDown(self):
+        """Cleans up the needed objects used throughout the test."""
+        self._temp_directory.cleanup()
+
+        for container_class in self._CONTAINER_CLASSES:
+            containers_manager.AttributeContainersManager.DeregisterAttributeContainer(
+                container_class
+            )
+
+    def _AddContainers(self, test_store, prefix, number_of_containers):
+        """Adds attribute containers and references to them in reverse order.
+
+        Args:
+          test_store (SQLiteAttributeContainerStore): store.
+          prefix (str): prefix of the attribute values.
+          number_of_containers (int): number of attribute containers per type.
+        """
+        identifiers = []
+        for index in range(number_of_containers):
+            container = test_lib.TestAttributeContainer()
+            container.attribute = f"{prefix:s}{index:d}"
+            test_store.AddAttributeContainer(container)
+            identifiers.append((container.attribute, container.GetIdentifier()))
+
+        for attribute, identifier in reversed(identifiers):
+            container = _TestReferenceContainer(attribute, identifier)
+            test_store.AddAttributeContainer(container)
+
+    def _CreateStore(self, path, prefix, number_of_containers):
+        """Creates a closed store.
+
+        Args:
+          path (str): path of the store.
+          prefix (str): prefix of the attribute values.
+          number_of_containers (int): number of attribute containers per type.
+        """
+        test_store = sqlite_store.SQLiteAttributeContainerStore()
+        test_store.Open(path=path, read_only=False)
+        try:
+            self._AddContainers(test_store, prefix, number_of_containers)
+        finally:
+            test_store.Close()
+
+    def _ExecuteSQL(self, path, *queries):
+        """Changes a store that is closed.
+
+        Args:
+          path (str): path of the store.
+          queries (tuple[str, ...]): SQL queries.
+        """
+        connection = sqlite3.connect(path)
+        try:
+            for query in queries:
+                connection.execute(query)
+            connection.commit()
+        finally:
+            connection.close()
+
+    def _ReadRows(self, path):
+        """Reads all tables, using another connection.
+
+        Args:
+          path (str): path of the store.
+
+        Returns:
+          dict[str, list[tuple[object, ...]]]: rows per table.
+        """
+        connection = sqlite3.connect(path)
+        try:
+            cursor = connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+            return {
+                name: sorted(connection.execute(f"SELECT * FROM {name:s}"))
+                for name, in cursor.fetchall()
+            }
+        finally:
+            connection.close()
+
+    def _CheckReferences(self, test_store, expected_attributes):
+        """Checks that references resolve to the matching attribute container.
+
+        Args:
+          test_store (SQLiteAttributeContainerStore): store.
+          expected_attributes (list[str]): expected attributes of the references.
+        """
+        references = list(test_store.GetAttributeContainers("test_reference"))
+        self.assertEqual(
+            [reference.attribute for reference in references], expected_attributes
+        )
+        self.assertEqual(
+            test_store.GetNumberOfAttributeContainers("test_reference"),
+            len(expected_attributes),
+        )
+        for reference in references:
+            container = test_store.GetAttributeContainerByIdentifier(
+                "test_container", reference.parent_identifier
+            )
+            self.assertEqual(container.attribute, reference.attribute)
+
+    def _CheckCopyRaises(
+        self,
+        expected_message,
+        container_types=None,
+        store_class=sqlite_store.SQLiteAttributeContainerStore,
+    ):
+        """Checks that a failing copy leaves the target store as it was.
+
+        Args:
+          expected_message (str): regular expression of the expected error.
+          container_types (Optional[list[str]]): attribute container types.
+          store_class (Optional[type]): class of the target store.
+        """
+        source_store = sqlite_store.SQLiteAttributeContainerStore()
+        source_store.Open(path=self._source_path)
+        try:
+            target_store = store_class()
+            target_store.Open(path=self._target_path, read_only=False)
+            try:
+                rows = self._ReadRows(self._target_path)
+                numbers = dict(target_store._attribute_container_sequence_numbers)
+
+                with self.assertRaisesRegex(OSError, expected_message):
+                    target_store.CopyAttributeContainers(
+                        source_store, container_types or self._CONTAINER_TYPES
+                    )
+
+                self.assertFalse(target_store._connection.in_transaction)
+                self.assertEqual(self._ReadRows(self._target_path), rows)
+                self.assertEqual(
+                    dict(target_store._attribute_container_sequence_numbers), numbers
+                )
+                # The store must remain usable.
+                number_of_containers = target_store.GetNumberOfAttributeContainers(
+                    "test_container"
+                )
+                container = test_lib.TestAttributeContainer()
+                container.attribute = "after"
+                target_store.AddAttributeContainer(container)
+
+                identifier = container.GetIdentifier()
+                self.assertEqual(identifier.sequence_number, number_of_containers + 1)
+
+                containers = list(target_store.GetAttributeContainers("test_container"))
+                self.assertEqual(len(containers), number_of_containers + 1)
+                self.assertEqual(containers[-1].attribute, "after")
+            finally:
+                target_store.Close()
+        finally:
+            source_store.Close()
+
+    def testCopyAttributeContainers(self):
+        """Tests the CopyAttributeContainers function on a new store."""
+        self._CreateStore(self._source_path, "s", 3)
+
+        source_store = sqlite_store.SQLiteAttributeContainerStore()
+        source_store.Open(path=self._source_path)
+        target_store = sqlite_store.SQLiteAttributeContainerStore()
+        target_store.Open(path=self._target_path, read_only=False)
+        try:
+            target_store.CopyAttributeContainers(source_store, self._CONTAINER_TYPES)
+            self._CheckReferences(target_store, ["s2", "s1", "s0"])
+
+            # The copy must be committed.
+            source_rows = self._ReadRows(self._source_path)
+            self.assertEqual(self._ReadRows(self._target_path), source_rows)
+        finally:
+            target_store.Close()
+            source_store.Close()
+
+    def testCopyAttributeContainersWithAllTypes(self):
+        """Tests copying values of all data types."""
+        manager = containers_manager.AttributeContainersManager
+        schema_helper.SchemaHelper.RegisterDataType(
+            "test.Pair", {"json": test_lib.TestPairJSONAttributeSerializer()}
+        )
+        manager.RegisterAttributeContainer(_TestAllTypesContainer)
+        try:
+            self._CreateStore(self._target_path, "t", 2)
+
+            source_store = sqlite_store.SQLiteAttributeContainerStore()
+            source_store.Open(path=self._source_path, read_only=False)
+            target_store = sqlite_store.SQLiteAttributeContainerStore()
+            target_store.Open(path=self._target_path, read_only=False)
+            try:
+                parent = test_lib.TestAttributeContainer()
+                parent.attribute = "parent"
+                source_store.AddAttributeContainer(parent)
+
+                container = _TestAllTypesContainer(
+                    flag=True,
+                    count=5,
+                    label="label",
+                    pair=("a", "b"),
+                    parent_identifier=parent.GetIdentifier(),
+                    timestamp=1234567890123456,
+                )
+                source_store.AddAttributeContainer(container)
+                source_store.AddAttributeContainer(_TestAllTypesContainer(flag=False))
+
+                target_store.CopyAttributeContainers(
+                    source_store, ["test_all_types", "test_container"]
+                )
+                containers = list(target_store.GetAttributeContainers("test_all_types"))
+                self.assertEqual(len(containers), 2)
+
+                first = containers[0]
+                second = containers[1]
+
+                self.assertIs(first.flag, True)
+                self.assertEqual(first.count, 5)
+                self.assertEqual(first.label, "label")
+                self.assertEqual(first.pair, ("a", "b"))
+                self.assertEqual(first.timestamp, 1234567890123456)
+                self.assertEqual(
+                    first.parent_identifier.CopyToString(), "test_container.3"
+                )
+
+                self.assertIs(second.flag, False)
+                for name in (
+                    "count",
+                    "label",
+                    "pair",
+                    "parent_identifier",
+                    "timestamp",
+                ):
+                    self.assertIsNone(getattr(second, name))
+            finally:
+                target_store.Close()
+                source_store.Close()
+        finally:
+            manager.DeregisterAttributeContainer(_TestAllTypesContainer)
+            schema_helper.SchemaHelper.DeregisterDataType("test.Pair")
+
+    def testCopyAttributeContainersWithCaches(self):
+        """Tests copying with containers in the target and in the caches."""
+        # Use more attribute containers than fit in the write cache.
+        number_of_containers = 60
+        self._CreateStore(self._target_path, "t", 2)
+
+        source_store = sqlite_store.SQLiteAttributeContainerStore()
+        source_store.Open(path=self._source_path, read_only=False)
+        target_store = sqlite_store.SQLiteAttributeContainerStore()
+        target_store.Open(path=self._target_path, read_only=False)
+        try:
+            self._AddContainers(source_store, "s", number_of_containers)
+            self.assertGreater(len(source_store._write_cache["test_container"]), 1)
+
+            self._AddContainers(target_store, "w", 3)
+            self.assertEqual(len(target_store._write_cache["test_container"]), 4)
+
+            # Add an attribute container to the read cache.
+            container = target_store.GetAttributeContainerByIndex("test_container", 1)
+            self.assertEqual(container.attribute, "t1")
+
+            expected_attributes = ["t1", "t0", "w2", "w1", "w0"]
+            copied_attributes = [
+                f"s{index:d}" for index in reversed(range(number_of_containers))
+            ]
+            for _ in range(2):
+                target_store.CopyAttributeContainers(
+                    source_store, self._CONTAINER_TYPES
+                )
+                expected_attributes.extend(copied_attributes)
+
+            self._CheckReferences(target_store, expected_attributes)
+
+            self._AddContainers(target_store, "a", 2)
+            expected_attributes.extend(["a1", "a0"])
+            self._CheckReferences(target_store, expected_attributes)
+
+            container = target_store.GetAttributeContainerByIndex("test_container", 1)
+            self.assertEqual(container.attribute, "t1")
+        finally:
+            target_store.Close()
+            source_store.Close()
+
+        target_store = sqlite_store.SQLiteAttributeContainerStore()
+        target_store.Open(path=self._target_path)
+        try:
+            self._CheckReferences(target_store, expected_attributes)
+        finally:
+            target_store.Close()
+
+    def testCopyAttributeContainersWithContainerTypes(self):
+        """Tests copying with repeated and missing attribute container types."""
+        self._CreateStore(self._source_path, "s", 2)
+        self._ExecuteSQL(self._source_path, "DROP TABLE test_reference")
+
+        source_store = sqlite_store.SQLiteAttributeContainerStore()
+        source_store.Open(path=self._source_path)
+        target_store = sqlite_store.SQLiteAttributeContainerStore()
+        target_store.Open(path=self._target_path, read_only=False)
+        try:
+            target_store.CopyAttributeContainers(
+                source_store, ["test_container", "test_reference", "Test_Container"]
+            )
+            number_of_containers = target_store.GetNumberOfAttributeContainers(
+                "test_container"
+            )
+            self.assertEqual(number_of_containers, 2)
+            self.assertFalse(target_store.HasAttributeContainers("test_reference"))
+
+            # The table is created when the first attribute container is added.
+            container = _TestReferenceContainer("first")
+            target_store.AddAttributeContainer(container)
+            containers = list(target_store.GetAttributeContainers("test_reference"))
+            self.assertEqual(len(containers), 1)
+        finally:
+            target_store.Close()
+            source_store.Close()
+
+    def testCopyAttributeContainersWithManyRows(self):
+        """Tests that copying does not read all rows in memory."""
+        number_of_rows = 2000
+        attribute_size = 10000
+
+        self._CreateStore(self._target_path, "t", 1)
+        self._CreateStore(self._source_path, "s", 1)
+        self._ExecuteSQL(
+            self._source_path,
+            f"WITH RECURSIVE numbers(number) AS (SELECT 2 UNION ALL SELECT number + 1 "
+            f"FROM numbers WHERE number < {number_of_rows:d}) INSERT INTO "
+            f"test_reference (attribute, parent_identifier) SELECT "
+            f"printf('%.*c', {attribute_size:d}, 'x'), 'test_container.1' FROM numbers",
+        )
+
+        source_store = sqlite_store.SQLiteAttributeContainerStore()
+        source_store.Open(path=self._source_path)
+        target_store = sqlite_store.SQLiteAttributeContainerStore()
+        target_store.Open(path=self._target_path, read_only=False)
+        try:
+            tracemalloc.start()
+            try:
+                target_store.CopyAttributeContainers(
+                    source_store, self._CONTAINER_TYPES
+                )
+                _, peak_size = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+
+            self.assertLess(peak_size, number_of_rows * attribute_size // 10)
+            self.assertEqual(
+                target_store.GetNumberOfAttributeContainers("test_reference"),
+                number_of_rows + 1,
+            )
+            container = target_store.GetAttributeContainerByIndex(
+                "test_reference", number_of_rows
+            )
+            self.assertEqual(len(container.attribute), attribute_size)
+            self.assertEqual(
+                container.parent_identifier.CopyToString(), "test_container.2"
+            )
+        finally:
+            target_store.Close()
+            source_store.Close()
+
+    def testCopyAttributeContainersWithNullReference(self):
+        """Tests copying an attribute container without a reference."""
+        self._CreateStore(self._target_path, "t", 1)
+        self._CreateStore(self._source_path, "s", 1)
+        self._ExecuteSQL(
+            self._source_path, "UPDATE test_reference SET parent_identifier = NULL"
+        )
+        source_store = sqlite_store.SQLiteAttributeContainerStore()
+        source_store.Open(path=self._source_path)
+        target_store = sqlite_store.SQLiteAttributeContainerStore()
+        target_store.Open(path=self._target_path, read_only=False)
+        try:
+            target_store.CopyAttributeContainers(source_store, ["test_reference"])
+
+            containers = list(target_store.GetAttributeContainers("test_reference"))
+            self.assertEqual(len(containers), 2)
+            self.assertEqual(containers[1].attribute, "s0")
+            self.assertIsNone(containers[1].parent_identifier)
+        finally:
+            target_store.Close()
+            source_store.Close()
+
+    def testCopyAttributeContainersWithStorageProfiler(self):
+        """Tests copying with a storage profiler."""
+        self._CreateStore(self._source_path, "s", 1)
+
+        profiler = profilers.StorageProfiler("copy", self._temp_directory.name)
+        profiler.Start()
+
+        source_store = sqlite_store.SQLiteAttributeContainerStore()
+        source_store.Open(path=self._source_path)
+        target_store = sqlite_store.SQLiteAttributeContainerStore()
+        target_store.SetStorageProfiler(profiler)
+        target_store.Open(path=self._target_path, read_only=False)
+        try:
+            target_store.CopyAttributeContainers(source_store, self._CONTAINER_TYPES)
+        finally:
+            target_store.Close()
+            source_store.Close()
+            profiler.Stop()
+
+        profile_path = os.path.join(self._temp_directory.name, "storage-copy.csv.gz")
+        with gzip.open(profile_path, mode="rt", encoding="utf-8") as profile_file:
+            lines = [line for line in profile_file if "copy_containers" in line]
+
+        self.assertEqual(len(lines), 2)
+
+    def testCopyAttributeContainersWithUnsupportedDataType(self):
+        """Tests copying values that the schema helper does not support."""
+        create_table_query = (
+            "CREATE TABLE test_unsupported (_identifier INTEGER PRIMARY KEY "
+            "AUTOINCREMENT, bad_attribute TEXT)"
+        )
+        self._CreateStore(self._target_path, "t", 1)
+        self._CreateStore(self._source_path, "s", 1)
+        self._ExecuteSQL(
+            self._source_path,
+            create_table_query,
+            "INSERT INTO test_unsupported (bad_attribute) VALUES "
+            "('<test_container.1>')",
+        )
+        container_types = ["test_unsupported", "test_container"]
+        self._CheckCopyRaises(
+            "unsupported data type: unsupported.Type", container_types=container_types
+        )
+
+        # A store that supports the data type can map the identifiers.
+        source_store = sqlite_store.SQLiteAttributeContainerStore()
+        source_store.Open(path=self._source_path)
+        target_store = _TestSQLiteAttributeContainerStoreMapsValues()
+        target_store.Open(path=self._target_path, read_only=False)
+        try:
+            target_store.CopyAttributeContainers(source_store, container_types)
+        finally:
+            target_store.Close()
+            source_store.Close()
+
+        rows = self._ReadRows(self._target_path)
+        self.assertEqual(rows["test_unsupported"], [(1, "<test_container.3>")])
+        self.assertEqual(rows["test_container"][2], (3, "s0"))
+
+    def testCopyAttributeContainersRaisesOnDifferentFormat(self):
+        """Tests that copying from a store with a different format raises."""
+        self._CreateStore(self._target_path, "t", 2)
+        self._CreateStore(self._source_path, "s", 2)
+
+        # A store can define additional metadata, such as a compression format.
+        self._ExecuteSQL(
+            self._source_path,
+            "INSERT INTO metadata (key, value) VALUES ('compression_format', 'zlib')",
+        )
+        self._CheckCopyRaises("different format")
+
+    def testCopyAttributeContainersRaisesOnDifferentSchema(self):
+        """Tests that copying from a store with a different schema raises."""
+        self._CreateStore(self._target_path, "t", 2)
+        self._CreateStore(self._source_path, "s", 2)
+        self._ExecuteSQL(
+            self._source_path, "ALTER TABLE test_reference ADD COLUMN extra TEXT"
+        )
+        # The attribute containers that were copied first must be removed.
+        container_types = ["test_container", "test_reference"]
+        self._CheckCopyRaises("different schema", container_types=container_types)
+
+        # The tables are equal but do not match the schema.
+        self._ExecuteSQL(
+            self._target_path, "ALTER TABLE test_reference ADD COLUMN extra TEXT"
+        )
+        self._CheckCopyRaises("different schema", container_types=container_types)
+
+    def testCopyAttributeContainersRaisesOnMissingRows(self):
+        """Tests that copying raises if rows are missing."""
+        self._CreateStore(self._target_path, "t", 2)
+
+        for sequence_number in (1, 2, 3):
+            with self.subTest(sequence_number=sequence_number):
+                self._CreateStore(self._source_path, "s", 3)
+                self._ExecuteSQL(
+                    self._source_path,
+                    f"DELETE FROM test_container WHERE _identifier = "
+                    f"{sequence_number:d}",
+                )
+                self._CheckCopyRaises("missing rows")
+
+            os.remove(self._source_path)
+
+        # The number of rows matches but the sequence numbers do not.
+        self._CreateStore(self._source_path, "s", 3)
+        self._ExecuteSQL(
+            self._source_path,
+            "UPDATE test_container SET _identifier = 0 WHERE _identifier = 2",
+        )
+        self._CheckCopyRaises("missing rows")
+
+    def testCopyAttributeContainersRaisesOnNumberOfRows(self):
+        """Tests that copying raises if a row is lost while copying."""
+        self._CreateStore(self._target_path, "t", 2)
+        self._CreateStore(self._source_path, "s", 2)
+        self._CheckCopyRaises(
+            "expected: 2, copied: 1",
+            store_class=_TestSQLiteAttributeContainerStoreLosesRow,
+        )
+
+    def testCopyAttributeContainersRaisesOnQueryError(self):
+        """Tests that copying raises if another store wrote to the same file."""
+        self._CreateStore(self._target_path, "t", 2)
+        self._CreateStore(self._source_path, "s", 2)
+
+        source_store = sqlite_store.SQLiteAttributeContainerStore()
+        source_store.Open(path=self._source_path)
+        target_store = sqlite_store.SQLiteAttributeContainerStore()
+        target_store.Open(path=self._target_path, read_only=False)
+        try:
+            self._ExecuteSQL(
+                self._target_path,
+                "INSERT INTO test_container (attribute) VALUES ('other')",
+            )
+            rows = self._ReadRows(self._target_path)
+
+            with self.assertRaisesRegex(OSError, "Unable to copy"):
+                target_store.CopyAttributeContainers(
+                    source_store, self._CONTAINER_TYPES
+                )
+
+            self.assertEqual(self._ReadRows(self._target_path), rows)
+        finally:
+            target_store.Close()
+            source_store.Close()
+
+    def testCopyAttributeContainersRaisesOnReference(self):
+        """Tests that copying raises if a reference does not resolve."""
+        # The target contains the attribute containers that would be linked wrongly.
+        self._CreateStore(self._target_path, "t", 9)
+        self._CreateStore(self._source_path, "s", 2)
+
+        self._CheckCopyRaises("Unable to map", container_types=["test_reference"])
+
+        for value in (
+            "'test_container.0'",
+            "'test_container.3'",
+            "'test_container.-1'",
+            "'test_container.1.1'",
+            "'test_container'",
+            "'other.1'",
+            "''",
+            "x'00'",
+        ):
+            with self.subTest(value=value):
+                self._ExecuteSQL(
+                    self._source_path,
+                    f"UPDATE test_reference SET parent_identifier = {value:s} "
+                    f"WHERE _identifier = 2",
+                )
+                self._CheckCopyRaises("Unable to map")
+
+    def testCopyAttributeContainersRaisesOnReferenceInNewStore(self):
+        """Tests that a table created by a failing copy is removed."""
+        self._CreateStore(self._target_path, "t", 0)
+        self._CreateStore(self._source_path, "s", 2)
+        self._ExecuteSQL(
+            self._source_path,
+            "UPDATE test_reference SET parent_identifier = 'test_container.3'",
+        )
+        self._CheckCopyRaises(
+            "Unable to map", container_types=["test_container", "test_reference"]
+        )
+
+    def testCopyAttributeContainersRaisesOnStore(self):
+        """Tests that copying raises if a store cannot be used."""
+        self._CreateStore(self._target_path, "t", 1)
+        self._CreateStore(self._source_path, "s", 1)
+
+        source_store = sqlite_store.SQLiteAttributeContainerStore()
+        target_store = sqlite_store.SQLiteAttributeContainerStore()
+
+        with self.assertRaisesRegex(OSError, "write to closed"):
+            target_store.CopyAttributeContainers(source_store, self._CONTAINER_TYPES)
+
+        target_store.Open(path=self._target_path)
+        try:
+            with self.assertRaisesRegex(OSError, "write to read-only"):
+                target_store.CopyAttributeContainers(
+                    source_store, self._CONTAINER_TYPES
+                )
+        finally:
+            target_store.Close()
+
+        target_store.Open(path=self._target_path, read_only=False)
+        try:
+            with self.assertRaisesRegex(OSError, "read from closed"):
+                target_store.CopyAttributeContainers(
+                    source_store, self._CONTAINER_TYPES
+                )
+
+            for unsupported_store in (target_store, None):
+                with self.assertRaisesRegex(OSError, "Unsupported attribute container"):
+                    target_store.CopyAttributeContainers(
+                        unsupported_store, self._CONTAINER_TYPES
+                    )
+
+            source_store.Open(path=self._source_path)
+            try:
+                with self.assertRaisesRegex(OSError, "Unsupported attribute container"):
+                    target_store.CopyAttributeContainers(source_store, ["bogus"])
+            finally:
+                source_store.Close()
+
+            self._CheckReferences(target_store, ["t0"])
+        finally:
+            target_store.Close()
+
+    def testCopyAttributeContainersRaisesWithWriteCache(self):
+        """Tests that a failing copy keeps containers in the write cache."""
+        self._CreateStore(self._target_path, "t", 2)
+        self._CreateStore(self._source_path, "s", 2)
+        self._ExecuteSQL(
+            self._source_path,
+            "UPDATE test_reference SET parent_identifier = 'test_container.3'",
+        )
+        expected_attributes = ["t1", "t0", "w2", "w1", "w0"]
+
+        source_store = sqlite_store.SQLiteAttributeContainerStore()
+        source_store.Open(path=self._source_path)
+        target_store = sqlite_store.SQLiteAttributeContainerStore()
+        target_store.Open(path=self._target_path, read_only=False)
+        try:
+            self._AddContainers(target_store, "w", 3)
+            self.assertEqual(len(target_store._write_cache["test_container"]), 4)
+
+            # The attribute containers that were copied first must be removed.
+            with self.assertRaisesRegex(OSError, "Unable to map"):
+                target_store.CopyAttributeContainers(
+                    source_store, ["test_container", "test_reference"]
+                )
+            self._CheckReferences(target_store, expected_attributes)
+        finally:
+            target_store.Close()
+            source_store.Close()
+
+        target_store = sqlite_store.SQLiteAttributeContainerStore()
+        target_store.Open(path=self._target_path)
+        try:
+            self._CheckReferences(target_store, expected_attributes)
+            self.assertEqual(
+                target_store.GetNumberOfAttributeContainers("test_container"), 5
+            )
+        finally:
+            target_store.Close()
 
 
 class SQLiteAttributeContainerStoreWithAttributeSerializerTest(test_lib.BaseTestCase):
