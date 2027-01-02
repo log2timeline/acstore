@@ -2752,7 +2752,11 @@ class SQLiteAttributeContainerStoreCopyTest(test_lib.BaseTestCase):
                 target_store.CopyAttributeContainers(
                     source_store, ["test_all_types", "test_container"]
                 )
-                first, second = target_store.GetAttributeContainers("test_all_types")
+                containers = list(target_store.GetAttributeContainers("test_all_types"))
+                self.assertEqual(len(containers), 2)
+
+                first = containers[0]
+                second = containers[1]
 
                 self.assertIs(first.flag, True)
                 self.assertEqual(first.count, 5)
