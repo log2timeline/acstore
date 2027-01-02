@@ -39,8 +39,21 @@ class SchemaHelper:
         Returns:
           AttributeSerializer: attribute serializer or None if not available.
         """
-        serializers = cls._data_types.get(data_type) or {}
+        serializers = cls.GetAttributeSerializers(data_type)
         return serializers.get(serialization_method)
+
+    @classmethod
+    def GetAttributeSerializers(cls, data_type):
+        """Retrieves the attribute serializers of a data type.
+
+        Args:
+          data_type (str): data type.
+
+        Returns:
+          dict[str, AttributeSerializer]: attribute serializers per method, which is
+              empty if not available.
+        """
+        return cls._data_types.get(data_type) or {}
 
     @classmethod
     def HasDataType(cls, data_type):
