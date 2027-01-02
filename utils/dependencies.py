@@ -42,13 +42,21 @@ class DependencyDefinition:
         self.name = name
         self.pypi_name = None
         self.rpm_name = None
-        self.skip_check = None
-        self.skip_requires = None
+        self.skip_check = False
+        self.skip_requires = False
         self.version_property = None
 
 
 class DependencyDefinitionReader:
     """Dependency definition reader."""
+
+    _BOOLEAN_VALUE_NAMES = frozenset(
+        [
+            "is_optional",
+            "skip_check",
+            "skip_requires",
+        ]
+    )
 
     _VALUE_NAMES = frozenset(
         [
@@ -77,8 +85,14 @@ class DependencyDefinitionReader:
           object: configuration value or None if the value does not exists.
         """
         try:
+            if value_name in self._BOOLEAN_VALUE_NAMES:
+                return config_parser.getboolean(section_name, value_name)
+
             return config_parser.get(section_name, value_name)
         except configparser.NoOptionError:
+            if value_name in self._BOOLEAN_VALUE_NAMES:
+                return False
+
             return None
 
     def Read(self, file_object):
@@ -179,8 +193,8 @@ class DependencyHelper:
         """Checks the version of a Python module.
 
         Args:
-          module_object (module): Python module.
           module_name (str): name of the Python module.
+          module_object (module): Python module.
           version_property (str): version attribute or function.
           minimum_version (str): minimum version.
           maximum_version (str): maximum version.
@@ -212,7 +226,13 @@ class DependencyHelper:
         # A string compare of both version strings will yield an incorrect result.
 
         # Strip any semantic suffixes such as a1, b1, pre, post, rc, dev.
-        module_version = self._VERSION_NUMBERS_REGEX.findall(module_version)[0]
+        version_numbers = self._VERSION_NUMBERS_REGEX.findall(module_version)
+        if not version_numbers:
+            return False, (
+                f"unable to parse module version: {module_name:s} {module_version:s}"
+            )
+
+        module_version = version_numbers[0]
 
         if module_version[-1] == ".":
             module_version = module_version[:-1]

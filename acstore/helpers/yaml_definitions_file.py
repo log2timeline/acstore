@@ -42,7 +42,9 @@ class YAMLAttributeContainerDefinitionsFile:
     * attributes, defines the attributes of the container.
     """
 
-    _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+    _IDENTIFIER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+
+    _SUPPORTED_ATTRIBUTE_KEYS = frozenset(["name", "type"])
 
     _SUPPORTED_KEYS = frozenset(["attributes", "name"])
 
@@ -98,6 +100,16 @@ class YAMLAttributeContainerDefinitionsFile:
                     f"invalid attribute at index: {attribute_index:d}."
                 )
 
+            different_attribute_keys = (
+                set(attribute_values) - self._SUPPORTED_ATTRIBUTE_KEYS
+            )
+            if different_attribute_keys:
+                different_attribute_keys = ", ".join(sorted(different_attribute_keys))
+                raise errors.ParseError(
+                    f"Invalid attribute container definition: {container_name:s} "
+                    f"undefined attribute keys: {different_attribute_keys:s}"
+                )
+
             attribute_name = attribute_values.get("name")
             if (
                 not attribute_name
@@ -148,10 +160,15 @@ class YAMLAttributeContainerDefinitionsFile:
         Yields:
           AttributeContainer: an attribute container.
         """
-        yaml_generator = yaml.safe_load_all(file_object)
+        try:
+            yaml_generator = yaml.safe_load_all(file_object)
 
-        for yaml_definition in yaml_generator:
-            yield self._ReadDefinition(yaml_definition)
+            for yaml_definition in yaml_generator:
+                yield self._ReadDefinition(yaml_definition)
+        except yaml.YAMLError as exception:
+            raise errors.ParseError(
+                f"Unable to parse YAML definitions with error: {exception!s}"
+            ) from exception
 
     def ReadFromFile(self, path):
         """Reads the definitions from a YAML file.
